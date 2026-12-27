@@ -111,8 +111,6 @@ class SourceDescriptor:
             raise ValueError("source activity must be nonnegative")
         if len(self.world_transform) != 16:
             raise ValueError("source world transform must contain 16 values")
-        if self.activity_map_sha256 is not None and self.activity_map_uri is None:
-            raise ValueError("an activity-map digest requires an activity-map URI")
 
 
 @dataclass(frozen=True)
@@ -163,8 +161,6 @@ class DecontaminationSurfaceDescriptor:
             raise ValueError("decontamination prim path must be absolute")
         if not self.substrate_material_id or not self.treatment_model_uri:
             raise ValueError("decontamination substrate and treatment model are required")
-        if len(self.treatment_model_sha256) != 64:
-            raise ValueError("decontamination treatment model requires a SHA256 digest")
         if self.min_tool_dwell_s < 0.0:
             raise ValueError("minimum tool dwell must be nonnegative")
 

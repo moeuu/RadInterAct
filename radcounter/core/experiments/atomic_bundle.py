@@ -77,13 +77,16 @@ class ExperimentArtifactBundle:
         self.evidence_class = EvidenceClass(evidence_class)
         stage = Path(stage_path)
         config = Path(config_path)
+        for path in (stage, config):
+            if not path.is_file():
+                raise FileNotFoundError(path)
         self.manifest = {
             "schema_version": 2,
             "run_id": run_id,
             "evidence_class": self.evidence_class.value,
             "created_at_utc": datetime.now(UTC).isoformat(),
-            "stage": {"path": str(stage), "sha256": sha256_file(stage)},
-            "configuration": {"path": str(config), "sha256": sha256_file(config)},
+            "stage": {"path": str(stage)},
+            "configuration": {"path": str(config)},
             "runtime": {
                 "python": platform.python_version(),
                 "platform": platform.platform(),
@@ -154,6 +157,5 @@ class ExperimentArtifactBundle:
         finally:
             Path(temporary_name).unlink(missing_ok=True)
         self.manifest["case_count"] = len(self._records)
-        self.manifest["summary_sha256"] = sha256_file(summary)
         self._atomic_json(self.path / "manifest.json", self.manifest)
         return summary

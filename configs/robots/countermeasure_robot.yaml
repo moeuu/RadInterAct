@@ -6,10 +6,13 @@ geometry_fidelity: manufacturer_asset
 source: https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_robots.html
 controller: ridgeback_franka_lula_ik
 asset: /Isaac/Robots/Clearpath/RidgebackFranka/ridgeback_franka.usd
-articulation_root: /World/CountermeasureRobot
-base_dofs: 3
+articulation_root: /World/CountermeasureRobot/base_link
+base_dofs: 4
+passive_roller_dofs: 48
+axle_rocker_dofs: 1
 arm_dofs: 7
 gripper_dofs: 2
+tool_compliance_dofs: 1
 end_effector_frames: [right_gripper, panda_hand]
 decon_tool_path: /World/CountermeasureRobot/panda_hand/RadCounterDeconTool/ContactPad
 maximum_payload_kg_per_arm: 3.0

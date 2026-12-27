@@ -153,28 +153,41 @@ def sample_surface_triangles(
         raise ValueError("surface indexes/activity are invalid")
     if mode == "stratified" and samples_per_triangle < 1:
         raise ValueError("samples_per_triangle must be positive")
-    detectors = None
-    if mode == "adaptive":
-        if detector_positions_world_m is None or maximum_samples_per_triangle < 1:
-            raise ValueError("adaptive mode requires detector positions and a positive cap")
-        detectors = np.asarray(detector_positions_world_m, dtype=np.float64)
-        if detectors.ndim != 2 or detectors.shape[1:] != (3,) or len(detectors) == 0:
-            raise ValueError("detector_positions_world_m must have shape (D,3)")
+    if mode in ("centroid", "stratified"):
+        # Preserve the authored triangle order, including zero-activity
+        # cells. The seeded draws are in the same face-major order as a
+        # separate (count, 2) draw per triangle.
+        count = 1 if mode == "centroid" else samples_per_triangle
+        corners = vertices[faces]
+        if count == 1:
+            points = corners.mean(axis=1)
+        else:
+            generator = rng if rng is not None else np.random.default_rng(0)
+            uv = generator.random((len(faces), count, 2))
+            u, v = np.sqrt(uv[..., 0]), uv[..., 1]
+            barycentric = np.stack((1 - u, u * (1 - v), u * v), axis=-1)
+            points = (barycentric @ corners).reshape(-1, 3)
+        return SourceSampleBatch(
+            points,
+            np.repeat(activity / count, count),
+            np.full(len(points), isotope_index, dtype=np.int64),
+            np.full(len(points), source_id_index, dtype=np.int64),
+            np.repeat(np.arange(len(faces), dtype=np.int64), count),
+        )
+    if mode != "adaptive":
+        raise ValueError(f"unsupported surface sampling mode {mode!r}")
+    if detector_positions_world_m is None or maximum_samples_per_triangle < 1:
+        raise ValueError("adaptive mode requires detector positions and a positive cap")
+    detectors = np.asarray(detector_positions_world_m, dtype=np.float64)
+    if detectors.ndim != 2 or detectors.shape[1:] != (3,) or len(detectors) == 0:
+        raise ValueError("detector_positions_world_m must have shape (D,3)")
     generator = rng if rng is not None else np.random.default_rng(0)
     positions: list[FloatArray] = []
     weights: list[float] = []
     triangle_ids: list[int] = []
     for triangle_id, face in enumerate(faces):
         triangle_vertices = vertices[face]
-        if mode == "centroid":
-            count = 1
-        elif mode == "stratified":
-            count = samples_per_triangle
-        else:
-            assert detectors is not None
-            count = _triangle_sample_count(
-                triangle_vertices, detectors, maximum_samples_per_triangle
-            )
+        count = _triangle_sample_count(triangle_vertices, detectors, maximum_samples_per_triangle)
         if count == 1:
             triangle_positions = triangle_vertices.mean(axis=0)[None, :]
         else:

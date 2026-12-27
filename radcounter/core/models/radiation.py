@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
@@ -167,15 +168,14 @@ class DetectorSpec:
             raise ValueError("detector response energies must be positive and strictly increasing")
         if response.shape != (len(energy), len(edges) - 1):
             raise ValueError(
-                "effective-area response must have shape "
-                "(response_energy_count, energy_bin_count)"
+                "effective-area response must have shape (response_energy_count, energy_bin_count)"
             )
         if background.shape != (len(edges) - 1,):
             raise ValueError("background must have one value per energy bin")
         if np.any(response < 0) or np.any(background < 0):
             raise ValueError("effective area and background must be nonnegative")
-        if self.dead_time_s < 0:
-            raise ValueError("dead_time_s must be nonnegative")
+        if not np.isfinite(self.dead_time_s) or self.dead_time_s < 0:
+            raise ValueError("dead_time_s must be finite and nonnegative")
         conversion = self.dose_conversion_sv_h_per_cps
         if conversion is not None:
             conversion = _float_array(conversion, ndim=1, name="dose_conversion")
@@ -193,6 +193,76 @@ class DetectorSpec:
 
         return len(self.energy_bin_edges_keV) - 1
 
+    @classmethod
+    def from_response_npz(
+        cls,
+        detector_id: str,
+        path: str | Path,
+        *,
+        energy_bin_edges_keV: FloatArray | None = None,
+        background_cps_per_bin: FloatArray | None = None,
+        dead_time_s: float = 0.0,
+        front_local: FloatArray | None = None,
+    ) -> DetectorSpec:
+        """Load incident energy, pulse edges and effective area in keV and m².
+
+        Optional pulse groups use the measured channel centers in [low, high).
+        Supplying fewer edges therefore also permits a pulse-height threshold.
+        Background is specified in the *output* groups, zero for net spectra.
+        A three-dimensional table also requires its local outward front axis
+        and a uniform cosine grid from back (-1) to front (+1).
+        """
+        with np.load(path, allow_pickle=False) as f:
+            edges = _float_array(f["edges_keV"], ndim=1, name="edges_keV")
+            energy = f["energy_keV"]
+            area = f["area_m2"]
+            if area.ndim == 3 and front_local is None:
+                raise ValueError("angular response requires front_local")
+            if front_local is not None:
+                if area.ndim != 3 or "cosines" not in f:
+                    raise ValueError("front_local requires a response with incidence cosines")
+                cosines = _float_array(f["cosines"], ndim=1, name="cosines")
+                if len(cosines) != len(area) or len(cosines) < 2 or not np.allclose(
+                    cosines, np.linspace(-1, 1, len(area)), rtol=0, atol=1e-12
+                ):
+                    raise ValueError("response cosines must span -1 to 1 in uniform steps")
+            area = _float_array(area, ndim=2 if front_local is None else 3, name="area_m2")
+        if len(edges) != area.shape[-1] + 1 or np.any(np.diff(edges) <= 0) or np.any(area < 0):
+            raise ValueError("invalid pulse channels in response table")
+        if energy_bin_edges_keV is not None:
+            centers = (edges[:-1] + edges[1:]) / 2
+            edges = _float_array(energy_bin_edges_keV, ndim=1, name="energy_bin_edges_keV")
+            groups = (centers[:, None] >= edges[:-1]) & (centers[:, None] < edges[1:])
+            if not np.all(groups.any(axis=0)):
+                raise ValueError("each pulse group must include a channel center")
+            area = area @ groups
+        if background_cps_per_bin is None:
+            background_cps_per_bin = np.zeros(max(0, len(edges) - 1))
+        if front_local is not None:
+            return DirectionalDetectorSpec(
+                detector_id, edges, energy, area[-1], background_cps_per_bin, dead_time_s,
+                front_local=front_local, angular_area_m2_per_bin=area,
+            )
+        return cls(detector_id, edges, energy, area, background_cps_per_bin, dead_time_s)
+
+    def effective_area_m2(self, energies_keV: FloatArray) -> FloatArray:
+        """Interpolate once per incident energy, sharing the weights across all channels."""
+        return self.front_area_m2(energies_keV)
+
+    def front_area_m2(self, energies_keV: FloatArray) -> FloatArray:
+        """Normal-incidence curve, including when a directional table is supplied."""
+        energies = _float_array(energies_keV, ndim=1, name="incident energies")
+        grid = self.response_energy_keV
+        if np.any(energies < grid[0]) or np.any(energies > grid[-1]):
+            raise ValueError(
+                f"detector {self.detector_id} response does not cover all incident energies"
+            )
+        hi = np.searchsorted(grid, energies, side="right").clip(max=len(grid) - 1)
+        lo = hi - 1
+        weight = ((energies - grid[lo]) / (grid[hi] - grid[lo]))[:, None]
+        area = self.effective_area_m2_per_bin
+        return (1 - weight) * area[lo] + weight * area[hi]
+
     def effective_area_m2_at(self, energy_keV: float) -> FloatArray:
         """Interpolate the effective-area output vector for one incident energy.
 
@@ -209,17 +279,38 @@ class DetectorSpec:
                 f"response range [{self.response_energy_keV[0]:g}, "
                 f"{self.response_energy_keV[-1]:g}] keV"
             )
-        return np.asarray(
-            [
-                np.interp(
-                    energy_keV,
-                    self.response_energy_keV,
-                    self.effective_area_m2_per_bin[:, bin_index],
-                )
-                for bin_index in range(self.energy_bin_count)
-            ],
-            dtype=np.float64,
-        )
+        return self.effective_area_m2(np.asarray([energy_keV]))[0]
+
+
+@dataclass(frozen=True, kw_only=True)
+class DirectionalDetectorSpec(DetectorSpec):
+    """Azimuth-averaged detector. The front slice is at normal incidence."""
+
+    front_local: FloatArray
+    angular_area_m2_per_bin: FloatArray
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        axis = _float_array(self.front_local, ndim=1, name="front_local")
+        length = np.linalg.norm(axis)
+        if axis.shape != (3,) or not (0 < length < np.inf):
+            raise ValueError("front_local requires one finite nonzero direction")
+        table = _float_array(self.angular_area_m2_per_bin, ndim=3, name="angular response")
+        if len(table) < 2 or table.min() < 0 or not np.array_equal(
+            table[-1], self.effective_area_m2_per_bin
+        ):
+            raise ValueError("angular response must agree with the front effective area")
+        # The validated table doubles as the immutable cache key. A moving
+        # receiver must not copy or revalidate all pulse channels on each tick.
+        frozen = np.ndarray(table.shape, dtype=np.float64, buffer=table.tobytes())
+        unit = axis / length
+        unit.setflags(write=False)
+        object.__setattr__(self, "front_local", unit)
+        object.__setattr__(self, "angular_area_m2_per_bin", frozen)
+        object.__setattr__(self, "effective_area_m2_per_bin", frozen[-1])
+
+    def effective_area_m2(self, energies_keV: FloatArray) -> FloatArray:
+        raise ValueError("directional response requires transport with an incident direction")
 
 
 @dataclass(frozen=True)

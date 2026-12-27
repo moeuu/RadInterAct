@@ -12,8 +12,12 @@ import numpy as np
 from radcounter.core.models.actions import ActionType, CountermeasureAction
 from radcounter.core.models.state import BeliefState
 from radcounter.core.planning.models import ActionCandidate, ActionMetrics, FeasibilityFacts
+from radcounter.core.radiation.materials import interpolate_attenuation_m_inv
+from radcounter.core.radiation.multiple_scatter import MultipleScatterModel, photon_materials
 from radcounter.core.scene import resolve_asset_uri
 from radcounter.core.treatment import load_treatment_material_model
+
+_GROUND_BODY_HEIGHT_M = 0.32
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +42,7 @@ class SceneCandidateConfig:
     shield_duration_s: float = 45.0
     decon_duration_s: float = 20.0
     enable_water_jet_candidates: bool = False
+    dry_wipes_to_storage: bool = False
     water_flow_rate_l_min: float = 6.0
     water_recovery_fraction: float = 0.75
     object_duration_s: float = 35.0
@@ -46,10 +51,13 @@ class SceneCandidateConfig:
     # all of its traversable rooms.  Curated spawn anchors can opt that root
     # out of the coarse AABB planner while PhysX still enforces its triangles.
     ignored_collision_paths: tuple[str, ...] = ()
+    countermeasure_base_pose_path: str | None = None
 
 
 class IsaacSceneFeasibilityProbe:
     """Evaluate path, IK, collision, grasp, support, and disposal constraints."""
+
+    _detours: dict[tuple[bytes, ...], tuple[np.ndarray, ...] | None] | None = None
 
     def __init__(
         self,
@@ -124,6 +132,21 @@ class IsaacSceneFeasibilityProbe:
         """Refresh collision geometry before a new live-scene planning pass."""
 
         self._collision_bounds_cache = None
+        self._detours = {}
+
+    def _mobile_collision_bounds(self):
+        for path, lower, upper in self._collision_bounds():
+            if upper[2] > 0.08 or self._attribute(
+                self.stage.GetPrimAtPath(path), "rad:navigation:lowObstacle", False
+            ):
+                yield path, lower, upper
+
+    def countermeasure_base_position(self) -> np.ndarray:
+        return self.world_position(
+            self.config.countermeasure_base_pose_path
+            or self.config.countermeasure_pose_path
+            or self.config.countermeasure_robot_path
+        )
 
     @staticmethod
     def _is_descendant(path: str, parent: str) -> bool:
@@ -148,14 +171,16 @@ class IsaacSceneFeasibilityProbe:
             *getattr(self.config, "ignored_collision_paths", ()),
         )
         clearance = self.config.mobile_clearance_m
+        lower_margin = np.asarray((clearance, clearance, 0.05))
+        upper_margin = np.asarray((clearance, clearance, 0.05 + _GROUND_BODY_HEIGHT_M))
         obstacles: list[tuple[str, np.ndarray, np.ndarray]] = []
-        for path, lower, upper in self._collision_bounds():
+        for path, lower, upper in self._mobile_collision_bounds():
             if any(self._is_descendant(path, item) for item in ignored):
                 continue
-            if upper[2] <= 0.08:
-                continue
-            expanded_lower = lower - np.asarray((clearance, clearance, 0.05))
-            expanded_upper = upper + np.asarray((clearance, clearance, 0.05))
+            # The route point represents the top of the chassis band. An
+            # obstacle also blocks it when the body below that point overlaps.
+            expanded_lower = lower - lower_margin
+            expanded_upper = upper + upper_margin
             obstacles.append((path, expanded_lower, expanded_upper))
         # Some referenced manufacturer robot assets expose their PhysX shapes
         # through schemas that are not returned by the generic
@@ -172,8 +197,8 @@ class IsaacSceneFeasibilityProbe:
             if robot_bounds is None:
                 continue
             robot_lower, robot_upper = robot_bounds
-            expanded_lower = robot_lower - np.asarray((clearance, clearance, 0.05))
-            expanded_upper = robot_upper + np.asarray((clearance, clearance, 0.05))
+            expanded_lower = robot_lower - lower_margin
+            expanded_upper = robot_upper + upper_margin
             obstacles.append((f"{robot_path}:articulated_bounds", expanded_lower, expanded_upper))
         if carried_object_path is not None:
             if carried_base_position_m is None:
@@ -185,10 +210,8 @@ class IsaacSceneFeasibilityProbe:
             relative_lower = carried_bounds[0] - base
             relative_upper = carried_bounds[1] - base
             swept_margin = np.asarray((0.12, 0.12, 0.05), dtype=np.float64)
-            for path, lower, upper in self._collision_bounds():
+            for path, lower, upper in self._mobile_collision_bounds():
                 if any(self._is_descendant(path, item) for item in ignored):
-                    continue
-                if upper[2] <= 0.08:
                     continue
                 # Configuration-space obstacle for the carried object's full
                 # AABB. A base position inside this box would make the carried
@@ -205,31 +228,124 @@ class IsaacSceneFeasibilityProbe:
     def _segment_available(
         start: np.ndarray,
         target: np.ndarray,
-        obstacles: tuple[tuple[str, np.ndarray, np.ndarray], ...],
+        lower: np.ndarray,
+        upper: np.ndarray,
     ) -> bool:
-        distance = float(np.linalg.norm(target[:2] - start[:2]))
-        sample_count = max(2, int(math.ceil(distance / 0.12)) + 1)
-        samples = np.linspace(start, target, sample_count)
-        samples[:, 2] = np.maximum(samples[:, 2], 0.32)
-        for _, expanded_lower, expanded_upper in obstacles:
-            inside = np.all((samples >= expanded_lower) & (samples <= expanded_upper), axis=1)
-            # A manipulation base pose is intentionally close to the serviced
-            # object and may sit inside its *inflated* clearance box without
-            # touching its real collision geometry.  Permit a monotonic exit
-            # from, or entry into, that endpoint margin; never permit crossing
-            # through the obstacle in the middle of a route.
-            first_outside = 0
-            while first_outside < len(inside) and inside[first_outside]:
-                first_outside += 1
-            last_outside = len(inside) - 1
-            while last_outside >= 0 and inside[last_outside]:
-                last_outside -= 1
-            if first_outside == len(inside):
-                return False
-            middle = inside[first_outside : last_outside + 1]
-            if bool(np.any(middle)):
+        start = np.asarray(start, dtype=float).copy()
+        target = np.asarray(target, dtype=float).copy()
+        start[2] = max(start[2], _GROUND_BODY_HEIGHT_M)
+        target[2] = max(target[2], _GROUND_BODY_HEIGHT_M)
+        nearby = np.all(
+            (upper >= np.minimum(start, target)) & (lower <= np.maximum(start, target)), axis=1
+        )
+        if not np.any(nearby):
+            return True
+        direction = target - start
+        moving = direction != 0.0
+        if not np.any(moving):
+            return False
+        # Intersect the full segment with each box. The broad phase above
+        # already excluded boxes separated on axes with zero motion.
+        first = (lower[nearby][:, moving] - start[moving]) / direction[moving]
+        last = (upper[nearby][:, moving] - start[moving]) / direction[moving]
+        entry = np.max(np.minimum(first, last), axis=1)
+        exit = np.min(np.maximum(first, last), axis=1)
+        intersects = (entry <= exit) & (exit >= 0.0) & (entry <= 1.0)
+        inside = (entry <= 0.0) & (exit >= 1.0)
+        crosses = (entry > 0.0) & (exit < 1.0)
+        if np.any(intersects & (inside | crosses)):
+            return False
+
+        # A parked chassis may be inside the inflated clearance margin.
+        # Its route must leave that margin on the nearby side of the box.
+        # Otherwise a small stopping residual can admit a traverse through
+        # the actual prop, including the prop about to be grasped.
+        nearby_lower, nearby_upper = lower[nearby, :2], upper[nearby, :2]
+        for endpoint, other, overlaps in (
+            (start, target, intersects & (entry <= 0.0)),
+            (target, start, intersects & (exit >= 1.0)),
+        ):
+            lo, hi = nearby_lower[overlaps], nearby_upper[overlaps]
+            if not len(lo):
+                continue
+            depth = np.concatenate((endpoint[:2] - lo, hi - endpoint[:2]), axis=1)
+            outside = np.concatenate((other[:2] < lo, other[:2] > hi), axis=1)
+            nearest = depth <= depth.min(axis=1, keepdims=True) + 1e-9
+            if not np.all(np.any(nearest & outside, axis=1)):
                 return False
         return True
+
+    @staticmethod
+    def _clear_corner_edges(start_xy, targets_xy, lower_xy, upper_xy):
+        """Batch segment tests in the common horizontal plane of free corners.
+
+        All corner endpoints were checked outside every expanded box. The
+        scalar departure/arrival logic is still used for both service poses.
+        """
+        visible = np.ones(len(targets_xy), dtype=bool)
+        if not len(lower_xy):
+            return visible
+        # Bound temporary storage independently of the number of CAD parts.
+        batch = max(1, 65536 // len(lower_xy))
+        low = lower_xy - start_xy
+        high = upper_xy - start_xy
+        outside = (low > 0) | (high < 0)
+        for begin in range(0, len(targets_xy), batch):
+            delta = targets_xy[begin:begin+batch, None, :] - start_xy
+            parallel = delta == 0
+            direction = np.where(parallel, 1.0, delta)
+            a, b = low / direction, high / direction
+            lo = np.where(parallel, np.where(outside, np.inf, -np.inf), np.minimum(a, b))
+            hi = np.where(parallel, np.inf, np.maximum(a, b))
+            entry = np.maximum(0, np.maximum(lo[:, :, 0], lo[:, :, 1]))
+            exit_ = np.minimum(1, np.minimum(hi[:, :, 0], hi[:, :, 1]))
+            visible[begin:begin+batch] = ~np.any(entry <= exit_, axis=1)
+        return visible
+
+    @staticmethod
+    def _route_nodes(start, target, lower, upper, z, lower_xy, upper_xy):
+        """Retain obstacle and corner order, including the first point of a near tie."""
+        low, high = lower[:, :2] - 0.04, upper[:, :2] + 0.04
+        corners = np.empty((len(lower), 4, 2))
+        corners[:, :2, 0] = low[:, :1]
+        corners[:, 2:, 0] = high[:, :1]
+        corners[:, ::2, 1] = low[:, 1:]
+        corners[:, 1::2, 1] = high[:, 1:]
+        corners = corners.reshape(-1, 2)
+
+        # Test the candidates in the common navigation plane. Keep memory
+        # proportional to scene size even for large numbers of CAD parts.
+        batch = max(1, 65536 // max(1, len(lower_xy)))
+        free = np.empty(len(corners), dtype=bool)
+        for i in range(0, len(corners), batch):
+            x, y = corners[i : i + batch].T
+            occupied = (
+                (x[:, None] >= lower_xy[:, 0])
+                & (x[:, None] <= upper_xy[:, 0])
+                & (y[:, None] >= lower_xy[:, 1])
+                & (y[:, None] <= upper_xy[:, 1])
+            )
+            free[i : i + batch] = ~occupied.any(axis=1)
+        # A corner within one micrometre of a prior waypoint must not
+        # introduce a zero-length edge. Only compare nearby grid cells.
+        points = np.empty((len(corners) + 2, 3), dtype=float)
+        points[:2] = (start, target)
+        nearby: dict[tuple[int, int], list[int]] = {}
+        count = 0
+        for point in (start, target, *corners[free]):
+            u, v = math.floor(point[0] * 1e6), math.floor(point[1] * 1e6)
+            if count >= 2 and any(
+                np.linalg.norm(point[:2] - points[k, :2]) < 1e-6
+                for a in (u - 1, u, u + 1)
+                for b in (v - 1, v, v + 1)
+                for k in nearby.get((a, b), ())
+            ):
+                continue
+            if count >= 2:
+                points[count] = (point[0], point[1], z)
+            nearby.setdefault((u, v), []).append(count)
+            count += 1
+        return points[:count]
 
     def plan_mobile_route(
         self,
@@ -240,7 +356,14 @@ class IsaacSceneFeasibilityProbe:
         moving_robot_path: str | None = None,
         carried_object_path: str | None = None,
         carried_base_position_m: np.ndarray | None = None,
+        released_object: tuple[str, np.ndarray] | None = None,
+        release_margin_m: float = 0.0,
     ) -> tuple[np.ndarray, ...] | None:
+        """Plan an approach or a departure without altering a physical prim.
+
+        For a departure the released load keeps its world orientation. Translate
+        all its collision bounds to the proposed root position before planning.
+        """
         start = np.asarray(start_m, dtype=np.float64)
         target = np.asarray(target_m, dtype=np.float64)
         obstacles = self._navigation_obstacles(
@@ -249,27 +372,53 @@ class IsaacSceneFeasibilityProbe:
             carried_object_path=carried_object_path,
             carried_base_position_m=carried_base_position_m,
         )
-        if self._segment_available(start, target, obstacles):
+        if not math.isfinite(release_margin_m) or release_margin_m < 0:
+            raise ValueError("release margin must be finite and nonnegative")
+        if released_object is not None:
+            path, placement = released_object
+            if carried_object_path or not any(
+                self._is_descendant(p, path) for p, _, _ in obstacles
+            ):
+                raise ValueError("departure requires the released load's collision geometry")
+            location = np.asarray(placement, dtype=float)
+            if location.shape != (3,) or not np.isfinite(location).all():
+                raise ValueError("release position requires three finite coordinates")
+            delta = location - self.world_position(path)
+            if abs(delta[2]) > 1e-4:
+                raise ValueError("departure expects a finite placement on the same floor")
+            margin = np.array([release_margin_m, release_margin_m, 0.0])
+            obstacles = tuple(
+                (p, lo + delta - margin, hi + delta + margin)
+                if self._is_descendant(p, path) else (p, lo, hi)
+                for p, lo, hi in obstacles
+            )
+        lower = np.asarray([lo for _, lo, _ in obstacles], dtype=np.float64).reshape(-1, 3)
+        upper = np.asarray([hi for _, _, hi in obstacles], dtype=np.float64).reshape(-1, 3)
+        if self._segment_available(start, target, lower, upper):
             return (target.copy(),)
 
-        navigation_z = max(float(start[2]), float(target[2]), 0.32)
-        corner_padding = 0.04
-        points = [start.copy(), target.copy()]
-        for _, lower, upper in obstacles:
-            for x in (lower[0] - corner_padding, upper[0] + corner_padding):
-                for y in (lower[1] - corner_padding, upper[1] + corner_padding):
-                    candidate = np.asarray((x, y, navigation_z), dtype=np.float64)
-                    if any(
-                        np.all(candidate >= other_lower) and np.all(candidate <= other_upper)
-                        for _, other_lower, other_upper in obstacles
-                    ):
-                        continue
-                    if not any(
-                        np.linalg.norm(candidate[:2] - point[:2]) < 1.0e-6 for point in points
-                    ):
-                        points.append(candidate)
+        # Feasibility checks and action parameters often request exactly
+        # the same path. Reuse only within this planning pass, after
+        # expanding all robot, load and release margins for the current pose.
+        plans = self._detours
+        if plans is None:
+            return self._detour(start, target, lower, upper)
+        key = (start.tobytes(), target.tobytes(), lower.tobytes(), upper.tobytes())
+        if key not in plans:
+            # Bound the number of obstacle arrays retained in a large pass.
+            if len(plans) >= 16:
+                plans.pop(next(iter(plans)))
+            plans[key] = self._detour(start, target, lower, upper)
+        route = plans[key]
+        return None if route is None else tuple(point.copy() for point in route)
 
+    def _detour(self, start, target, lower, upper):
+        navigation_z = max(float(start[2]), float(target[2]), _GROUND_BODY_HEIGHT_M)
+        plane = (lower[:, 2] <= navigation_z) & (upper[:, 2] >= navigation_z)
+        lower_xy, upper_xy = lower[plane, :2], upper[plane, :2]
+        points = self._route_nodes(start, target, lower, upper, navigation_z, lower_xy, upper_xy)
         count = len(points)
+        xy = points[:, :2]
         distances = np.full(count, np.inf, dtype=np.float64)
         previous = np.full(count, -1, dtype=np.int64)
         visited = np.zeros(count, dtype=bool)
@@ -282,10 +431,16 @@ class IsaacSceneFeasibilityProbe:
             if not np.isfinite(distances[current]) or current == 1:
                 break
             visited[current] = True
+            if current >= 2:
+                corners = candidates[candidates >= 2]
+                visible = self._clear_corner_edges(xy[current], xy[corners], lower_xy, upper_xy)
+                candidates = np.r_[candidates[candidates == 1], corners[visible]]
             for neighbor in candidates:
                 neighbor_index = int(neighbor)
-                if neighbor_index == current or not self._segment_available(
-                    points[current], points[neighbor_index], obstacles
+                if neighbor_index == current:
+                    continue
+                if (current < 2 or neighbor_index < 2) and not self._segment_available(
+                    points[current], points[neighbor_index], lower, upper
                 ):
                     continue
                 tentative = distances[current] + float(
@@ -351,10 +506,8 @@ class IsaacSceneFeasibilityProbe:
             *getattr(self.config, "ignored_collision_paths", ()),
         )
         clearance = float(self.config.mobile_clearance_m)
-        for path, lower, upper in self._collision_bounds():
+        for path, lower, upper in self._mobile_collision_bounds():
             if any(self._is_descendant(path, item) for item in ignored):
-                continue
-            if upper[2] <= 0.08:
                 continue
             inside_xy = bool(
                 lower[0] - clearance <= position[0] <= upper[0] + clearance
@@ -482,9 +635,7 @@ class IsaacSceneFeasibilityProbe:
         placement_manipulator_target_m: np.ndarray | None = None,
         requires_disposal: bool = False,
     ) -> FeasibilityFacts:
-        robot_position = self.world_position(
-            self.config.countermeasure_pose_path or self.config.countermeasure_robot_path
-        )
+        robot_position = self.countermeasure_base_position()
         path_to_pickup = self.mobile_path_available(
             robot_position,
             pickup_base_m,
@@ -600,9 +751,7 @@ class IsaacActionCandidateGenerator:
             aligned = local_bound.ComputeAlignedRange()
             local_minimum = np.asarray(aligned.GetMin(), dtype=np.float64)
             local_maximum = np.asarray(aligned.GetMax(), dtype=np.float64)
-            if not np.all(np.isfinite(local_minimum)) or not np.all(
-                np.isfinite(local_maximum)
-            ):
+            if not np.all(np.isfinite(local_minimum)) or not np.all(np.isfinite(local_maximum)):
                 return self.probe.world_position(prim)
             local_center = (local_minimum + local_maximum) * 0.5
             self._authored_local_center_by_path[path] = local_center.copy()
@@ -639,52 +788,92 @@ class IsaacActionCandidateGenerator:
         self._authored_grasp_from_root_by_path[object_path] = offset.copy()
         return offset
 
-    def _public_source_samples(self, belief: BeliefState) -> tuple[np.ndarray, np.ndarray]:
-        strengths_by_path: dict[str, float] = {}
-        for basis_id, strength in zip(belief.basis_ids, belief.source_strength_bq, strict=True):
-            basis_path = basis_id.split("#", 1)[0]
-            strengths_by_path[basis_path] = strengths_by_path.get(basis_path, 0.0) + float(strength)
-        positions: list[np.ndarray] = []
-        strengths: list[np.ndarray] = []
-        visible_sources = [
-            source for source in self.simulation.sources if not source.hidden_from_estimator
-        ]
-        for source in visible_sources:
-            value = strengths_by_path.get(source.prim_path)
-            if value is None:
-                continue
-            positions.append(np.asarray(source.positions_m, dtype=np.float64))
-            strengths.append(np.full(len(source.positions_m), value / len(source.positions_m)))
-        if not positions and visible_sources and float(np.sum(belief.source_strength_bq)) > 0:
-            all_positions = np.concatenate(
-                [np.asarray(source.positions_m, dtype=np.float64) for source in visible_sources]
-            )
-            positions.append(all_positions)
-            strengths.append(
-                np.full(
-                    len(all_positions),
-                    float(np.sum(belief.source_strength_bq)) / len(all_positions),
-                )
-            )
-        if not positions:
-            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
-        return np.concatenate(positions), np.concatenate(strengths)
+    @staticmethod
+    def _fitted_strengths(belief: BeliefState) -> dict[str, float]:
+        strengths: dict[str, float] = {}
+        for basis_id, value in zip(belief.basis_ids, belief.source_strength_bq, strict=True):
+            path = basis_id.split("#", 1)[0]
+            strengths[path] = strengths.get(path, 0.0) + float(value)
+        return strengths
 
-    def belief_rate_proxy(self, position_m: np.ndarray, belief: BeliefState) -> float:
-        origins, strengths = self._public_source_samples(belief)
-        if not len(origins):
-            return 0.0
-        targets = np.repeat(
-            np.asarray(position_m, dtype=np.float64).reshape(1, 3), len(origins), axis=0
+    def _public_estimates(self, belief: BeliefState) -> list[tuple[Any, float]]:
+        """Keep nuisance terms in the fitted background out of the target list."""
+        strengths = self._fitted_strengths(belief)
+        return [
+            (s, strengths[s.prim_path])
+            for s in self.simulation.sources
+            if not s.hidden_from_estimator and strengths.get(s.prim_path, 0.0) > 0
+        ]
+
+    def _preview_spectrum(self, isotope: str) -> tuple[np.ndarray, np.ndarray]:
+        """Conditional line probabilities for the geometric preview per emitted photon."""
+        lines = self.simulation.configuration.isotopes[isotope]
+        energies = np.asarray([line.energy_keV for line in lines], dtype=float)
+        weights = np.asarray([line.yield_per_decay for line in lines], dtype=float)
+        if (
+            not np.isfinite(energies).all()
+            or np.any(energies <= 0)
+            or not np.isfinite(weights).all()
+            or np.any(weights < 0)
+            or weights.sum() <= 0
+        ):
+            raise ValueError(f"invalid preview emission spectrum for {isotope}")
+        return energies, weights / weights.sum()
+
+    def _task_detector(self):
+        locations = self.simulation.detectors
+        if not locations:
+            raise RuntimeError("the scene has no task detector")
+        return next(
+            (d for d in locations if d.prim_path == self.config.task_detector_path), locations[0]
         )
-        distances = np.maximum(
-            np.linalg.norm(targets - origins, axis=1),
-            self.simulation.configuration.minimum_distance_m,
-        )
-        transmission = self.simulation.transport.transmission(
-            origins, targets, np.asarray([661.657], dtype=np.float64)
-        )[:, 0]
-        return float(np.sum(strengths * transmission / (4.0 * math.pi * distances**2)))
+
+    def _task_rate(
+        self,
+        belief: BeliefState,
+        action: CountermeasureAction | None = None,
+        remaining_fraction: float = 1.0,
+    ) -> float:
+        """Predict gross cps from the same public templates as the estimator.
+
+        Only the targeted column changes in this preview. Measured post-action
+        geometry, contacts and fresh counts supersede this approximation.
+        """
+        sim = self.simulation
+        location = self._task_detector()
+        counter = sim.configuration.detectors[location.detector_id]
+        strengths = self._fitted_strengths(belief)
+        paths = [p for p in sim.belief_source_paths if strengths.get(p, 0) > 0]
+        incident = float(sum(counter.background_cps_per_bin))
+        if paths:
+            response = sim.public_source_response(
+                source_paths=paths, detector_paths=[location.prim_path]
+            )
+            rates = dict(
+                zip(response.source_paths, response.source_rate_cps_per_bq[0], strict=True)
+            )
+            incident += sum(strengths[path] * rates[path] for path in paths)
+            if action is not None and remaining_fraction < 1:
+                target = action.target_prim_path
+                if action.action_type in {ActionType.PLACE_SHIELD, ActionType.MOVE_SHIELD}:
+                    focus = self._dominant_source(belief)
+                    target = focus.prim_path if focus else None
+                if target in rates:
+                    loss = strengths[target] * (1.0 - max(0.0, remaining_fraction))
+                    incident -= loss * rates[target]
+                    if (
+                        action.action_type == ActionType.DECONTAMINATE
+                        and self.config.dry_wipes_to_storage
+                        and action.parameters.get("treatment_method") == "dry_contact"
+                    ):
+                        zone = self.stage.GetPrimAtPath(self.config.disposal_zone_path)
+                        receiver = self._attribute(zone, "rad:disposal:wipeReceiver", None)
+                        dest = self.probe.world_position(receiver or self.config.disposal_zone_path)
+                        source = next(
+                            s for s, _ in self._public_estimates(belief) if s.prim_path == target
+                        )
+                        incident += loss * sim.public_point_rate(dest, source.isotope_id, location)
+        return float(incident / (1 + counter.dead_time_s * incident))
 
     def _task_position(self) -> np.ndarray:
         prim = self.stage.GetPrimAtPath(self.config.task_detector_path)
@@ -728,8 +917,7 @@ class IsaacActionCandidateGenerator:
         information_fraction: float = 0.0,
         tags: frozenset[str] = frozenset(),
     ) -> ActionCandidate:
-        baseline = self.belief_rate_proxy(self._task_position(), belief)
-        expected = baseline * float(np.clip(remaining_fraction, 0.0, 1.0))
+        expected = self._task_rate(belief, action, remaining_fraction)
         uncertainty = float(np.sqrt(max(np.trace(belief.covariance), 0.0)))
         failed_facts = sum(
             not value
@@ -846,6 +1034,7 @@ class IsaacActionCandidateGenerator:
 
     def _decon_candidates(self, belief: BeliefState) -> list[ActionCandidate]:
         robot = self._robot_position(self.config.countermeasure_robot_path)
+        base_start = self.probe.countermeasure_base_position()
         candidates: list[ActionCandidate] = []
         for prim in self.stage.Traverse():
             if not bool(self._attribute(prim, "rad:decon:enabled", False)):
@@ -875,7 +1064,7 @@ class IsaacActionCandidateGenerator:
                 requires_grasp=False,
             )
             route = self.probe.plan_mobile_route(
-                robot,
+                base_start,
                 base,
                 moving_robot_path=self.config.countermeasure_robot_path,
             )
@@ -973,21 +1162,68 @@ class IsaacActionCandidateGenerator:
                 )
         return candidates
 
-    def _shield_reduction(self, shield: Any) -> float:
+    def _shield_reduction(self, shield: Any, belief: BeliefState | None = None) -> float:
+        """Normal-incidence direct estimate for the candidate preview only."""
         material_id = str(self._attribute(shield, "rad:material:id", "lead"))
-        energy, attenuation = self.simulation.configuration.materials[material_id]
-        coefficient = float(np.interp(661.657, energy, attenuation))
-        bounds = self.probe.bounds(shield)
-        thickness = 0.05 if bounds is None else float(np.min(bounds[1] - bounds[0]))
-        return float(math.exp(-coefficient * max(thickness, 1.0e-4)))
+        configuration = self.simulation.configuration
+        if belief is None:
+            # A material-only preview is unambiguous for a single configured spectrum.
+            (isotope,) = self.simulation.configuration.isotopes
+        else:
+            focus = self._dominant_source(belief)
+            if focus is None:
+                raise ValueError("shield preview requires an estimated public source")
+            isotope = focus.isotope_id
+        lines, weights = self._preview_spectrum(isotope)
+        model = configuration.buildup_model
+        if isinstance(model, MultipleScatterModel):
+            material = photon_materials(model.density_g_cm3).get(material_id)
+            grid = material.energies_keV
+            if lines.min() < grid[0] or lines.max() > grid[-1]:
+                raise ValueError("shield preview outside photon coefficient grid")
+            # The collision solver interpolates linearly in energy between knots.
+            coefficients = np.interp(lines, grid, material.linear_attenuation_m_inv)
+        else:
+            coefficients = interpolate_attenuation_m_inv(
+                lines, *configuration.materials[material_id], material_id=material_id
+            )
+        # The support feet and handle can be much wider than the absorber.
+        thickness = self._attribute(shield, "rad:shield:thicknessM", None)
+        if thickness is None:
+            bounds = self.probe.bounds(shield)
+            thickness = 0.05 if bounds is None else float(np.min(bounds[1] - bounds[0]))
+        thickness = float(thickness)
+        if not np.isfinite(thickness) or thickness <= 0:
+            raise ValueError("shield thickness must be finite and positive")
+        return float(weights @ np.exp(-coefficients * thickness))
 
-    def _shield_candidates(self, belief: BeliefState) -> list[ActionCandidate]:
-        source_positions, source_strengths = self._public_source_samples(belief)
-        if not len(source_positions):
+    def _dominant_source(self, belief: BeliefState) -> Any | None:
+        candidates = self._public_estimates(belief)
+        if not candidates:
+            return None
+        return max(candidates, key=lambda pair: (pair[1], pair[0].prim_path))[0]
+
+    def _shield_focus_position(self, belief: BeliefState) -> np.ndarray | None:
+        """Choose the dominant public source's geometric center, not its first ray.
+
+        A surface's total estimated activity is independent of its quadrature
+        sample count and triangle ordering. Private activity weights are never
+        used to choose a placement target.
+        """
+        source = self._dominant_source(belief)
+        if source is None:
+            return None
+        return np.mean(np.asarray(source.positions_m, dtype=float), axis=0)
+
+    def _shield_candidates(
+        self, belief: BeliefState, *, target_path: str | None = None
+    ) -> list[ActionCandidate]:
+        source = self._shield_focus_position(belief)
+        if source is None:
             return []
-        source = source_positions[int(np.argmax(source_strengths))]
         protected = self._task_position()
         robot = self._robot_position(self.config.countermeasure_robot_path)
+        base_start = self.probe.countermeasure_base_position()
         candidates: list[ActionCandidate] = []
         for shield in self.stage.Traverse():
             if self._attribute(shield, "rad:role", "") != "shield":
@@ -995,6 +1231,8 @@ class IsaacActionCandidateGenerator:
             if not bool(self._attribute(shield, "rad:shield:movable", False)):
                 continue
             shield_path = str(shield.GetPath())
+            if target_path is not None and shield_path != target_path:
+                continue
             deployed = bool(self._attribute(shield, "rad:shield:deployed", False))
             deployment_state = "deployed" if deployed else "available"
             pickup = self._center(shield)
@@ -1004,6 +1242,7 @@ class IsaacActionCandidateGenerator:
             grasp_position = self.probe.world_position(f"{shield_path.rstrip('/')}/{frame_name}")
             grasp_from_root = self._grasp_from_root(shield, frame_name)
             pickup_base = self._base_for_end_effector(grasp_position, robot_z=float(robot[2]))
+            reduction = self._shield_reduction(shield, belief)
             for fraction in self.config.shield_line_fractions:
                 target = source + fraction * (protected - source)
                 target[2] = pickup[2]
@@ -1059,7 +1298,7 @@ class IsaacActionCandidateGenerator:
                         "object_path": shield_path,
                         "pickup_base_position_m": pickup_base.tolist(),
                         "placement_base_position_m": placement_base.tolist(),
-                        "pickup_base_route_m": self._route(robot, pickup_base, shield_path),
+                        "pickup_base_route_m": self._route(base_start, pickup_base, shield_path),
                         "placement_base_route_m": self._route(
                             pickup_base,
                             placement_base,
@@ -1085,14 +1324,17 @@ class IsaacActionCandidateGenerator:
                         belief,
                         facts,
                         target_m=target,
-                        remaining_fraction=self._shield_reduction(shield),
+                        remaining_fraction=reduction,
                         tags=frozenset({"shield", "scene_derived"}),
                     )
                 )
         return candidates
 
-    def _object_candidates(self, belief: BeliefState) -> list[ActionCandidate]:
+    def _object_candidates(
+        self, belief: BeliefState, *, target_path: str | None = None, include_disposal: bool = True
+    ) -> list[ActionCandidate]:
         robot = self._robot_position(self.config.countermeasure_robot_path)
+        base_start = self.probe.countermeasure_base_position()
         zone = self.stage.GetPrimAtPath(self.config.disposal_zone_path)
         if not zone or not zone.IsValid():
             return []
@@ -1104,6 +1346,8 @@ class IsaacActionCandidateGenerator:
             if self._attribute(prim, "rad:role", "") == "shield":
                 continue
             object_path = str(prim.GetPath())
+            if target_path is not None and target_path != object_path:
+                continue
             object_root = self.probe.world_position(prim)
             placement_reference = str(
                 self._attribute(prim, "rad:manipulation:placementReference", "")
@@ -1145,14 +1389,13 @@ class IsaacActionCandidateGenerator:
                 or abs(float(parking_offset[2])) > 1.0e-9
             ):
                 raise ValueError(
-                    f"{object_path} requires a finite horizontal "
-                    "rad:manipulation:parkingOffsetM"
+                    f"{object_path} requires a finite horizontal rad:manipulation:parkingOffsetM"
                 )
             parking_root = zone_position + parking_offset
             parking_root[2] = object_root[2]
             parking_center = parking_root + center_from_root
             parking_grasp = parking_root + grasp_from_root
-            placement_options: list[tuple[float, np.ndarray, FeasibilityFacts]] = []
+            placement = None
             for placement_yaw in (0.0, math.pi, math.pi / 2.0, -math.pi / 2.0):
                 option_base = self._base_for_end_effector(
                     parking_grasp,
@@ -1169,18 +1412,16 @@ class IsaacActionCandidateGenerator:
                     pickup_manipulator_target_m=grasp_position,
                     placement_manipulator_target_m=parking_grasp,
                 )
-                placement_options.append((placement_yaw, option_base, option_facts))
-            placement_yaw, placement_base, facts = next(
-                (
-                    option
-                    for option in placement_options
-                    if option[2].mobile_path_available
-                    and option[2].manipulator_reachable
-                    and option[2].collision_free
-                    and option[2].placement_stable
-                ),
-                placement_options[0],
-            )
+                option = placement_yaw, option_base, option_facts
+                if placement is None:
+                    placement = option
+                if (
+                    option_facts.mobile_path_available and option_facts.manipulator_reachable
+                    and option_facts.collision_free and option_facts.placement_stable
+                ):
+                    placement = option
+                    break
+            placement_yaw, placement_base, facts = placement
             action = CountermeasureAction(
                 action_id=f"move-{self._safe_name(object_path)}",
                 action_type=ActionType.MOVE_OBJECT,
@@ -1191,7 +1432,7 @@ class IsaacActionCandidateGenerator:
                     "object_path": object_path,
                     "pickup_base_position_m": pickup_base.tolist(),
                     "placement_base_position_m": placement_base.tolist(),
-                    "pickup_base_route_m": self._route(robot, pickup_base, object_path),
+                    "pickup_base_route_m": self._route(base_start, pickup_base, object_path),
                     "placement_base_route_m": self._route(
                         pickup_base,
                         placement_base,
@@ -1213,7 +1454,9 @@ class IsaacActionCandidateGenerator:
                     tags=frozenset({"object_move", "scene_derived"}),
                 )
             )
-            if not bool(self._attribute(prim, "rad:manipulation:removable", False)):
+            if not include_disposal or not bool(
+                self._attribute(prim, "rad:manipulation:removable", False)
+            ):
                 continue
             # A removable object may first have been parked next to the
             # disposal zone.  Re-approaching that grasp from yaw zero places
@@ -1229,9 +1472,7 @@ class IsaacActionCandidateGenerator:
             # rotating it here would send the carried drum one metre north
             # before asking the arm to move it back at the disposal zone.
             removal_grasp = removal_root + grasp_from_root
-            removal_options: list[
-                tuple[float, np.ndarray, float, np.ndarray, FeasibilityFacts]
-            ] = []
+            removal = None
             yaws = (math.pi, 0.0, math.pi / 2.0, -math.pi / 2.0)
             for removal_pickup_yaw in yaws:
                 option_pickup_base = self._base_for_end_effector(
@@ -1257,29 +1498,25 @@ class IsaacActionCandidateGenerator:
                         placement_manipulator_target_m=removal_grasp,
                         requires_disposal=True,
                     )
-                    removal_options.append(
-                        (
-                            removal_pickup_yaw,
-                            option_pickup_base,
-                            removal_yaw,
-                            option_removal_base,
-                            option_facts,
-                        )
+                    option = (
+                        removal_pickup_yaw, option_pickup_base, removal_yaw,
+                        option_removal_base, option_facts,
                     )
+                    if removal is None:
+                        removal = option
+                    if all(vars(option_facts).values()):
+                        removal = option
+                        break
+                else:
+                    continue
+                break
             (
                 removal_pickup_yaw,
                 removal_pickup_base,
                 removal_yaw,
                 removal_base,
                 removal_facts,
-            ) = next(
-                (
-                    option
-                    for option in removal_options
-                    if all(vars(option[4]).values())
-                ),
-                removal_options[0],
-            )
+            ) = removal
             remove = CountermeasureAction(
                 action_id=f"remove-{self._safe_name(object_path)}",
                 action_type=ActionType.REMOVE_OBJECT,
@@ -1291,7 +1528,9 @@ class IsaacActionCandidateGenerator:
                     "disposal_zone_path": self.config.disposal_zone_path,
                     "pickup_base_position_m": removal_pickup_base.tolist(),
                     "placement_base_position_m": removal_base.tolist(),
-                    "pickup_base_route_m": self._route(robot, removal_pickup_base, object_path),
+                    "pickup_base_route_m": self._route(
+                        base_start, removal_pickup_base, object_path
+                    ),
                     "placement_base_route_m": self._route(
                         removal_pickup_base,
                         removal_base,
@@ -1337,6 +1576,41 @@ class IsaacActionCandidateGenerator:
         self.probe.invalidate_collision_cache()
         return tuple(self._measurement_candidates(belief))
 
+    def generate_for_action(
+        self, belief: BeliefState, action_type: ActionType, target_path: str | None
+    ) -> tuple[ActionCandidate, ...]:
+        """Replan the requested operation against live geometry before execution."""
+        self._latest.clear()
+        if action_type in {ActionType.PLACE_SHIELD, ActionType.MOVE_SHIELD}:
+            # A deployed shield can switch between placement and movement
+            # without changing the operator's selected identifier.
+            self.probe.invalidate_collision_cache()
+            return tuple(self._shield_candidates(belief, target_path=target_path))
+        if action_type == ActionType.DECONTAMINATE:
+            return self.generate_decon_actions(belief)
+        if action_type == ActionType.MEASURE:
+            return self.generate_measurement_actions(belief)
+        if action_type in {ActionType.MOVE_OBJECT, ActionType.REMOVE_OBJECT}:
+            self.probe.invalidate_collision_cache()
+            return tuple(
+                self._object_candidates(
+                    belief,
+                    target_path=target_path,
+                    include_disposal=action_type == ActionType.REMOVE_OBJECT,
+                )
+            )
+        return self.generate_all(belief)
+
+    def plan_measurement_return(self, home_position_m):
+        """Replan against current geometry after any preceding station or intervention."""
+        self.probe.invalidate_collision_cache()
+        current = self._robot_position(self.config.measurement_robot_path)
+        return self.probe.plan_mobile_route(
+            current,
+            np.asarray(home_position_m, dtype=float),
+            moving_robot_path=self.config.measurement_robot_path,
+        )
+
     def generate_decon_actions(self, belief: BeliefState) -> tuple[ActionCandidate, ...]:
         self.probe.invalidate_collision_cache()
         return tuple(self._decon_candidates(belief))
@@ -1353,12 +1627,12 @@ class IsaacActionCandidateGenerator:
         candidate = self._latest.get(action.action_id)
         if candidate is None:
             raise KeyError(f"action was not generated from the current scene: {action.action_id}")
-        baseline = self.belief_rate_proxy(self._task_position(), belief)
+        baseline = self._task_rate(belief)
         peak = candidate.metrics.expected_peak_dose_rate_sv_h
         predicted_rate = peak / self.config.dose_proxy_to_sv_h
         return {
             "action_id": action.action_id,
-            "detector_path": self.config.task_detector_path,
+            "detector_path": self._task_detector().prim_path,
             "baseline_rate_proxy_cps": baseline,
             "predicted_rate_proxy_cps": predicted_rate,
             "belief_revision": vars(belief.revision),
@@ -1366,6 +1640,6 @@ class IsaacActionCandidateGenerator:
         }
 
     def evaluate_task(self, belief: BeliefState) -> tuple[float, float]:
-        rate = self.belief_rate_proxy(self._task_position(), belief)
+        rate = self._task_rate(belief)
         peak_sv_h = rate * self.config.dose_proxy_to_sv_h
         return peak_sv_h / 3600.0, peak_sv_h

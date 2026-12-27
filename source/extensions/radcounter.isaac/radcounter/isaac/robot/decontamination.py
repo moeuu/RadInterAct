@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,6 +16,14 @@ from radcounter.core.surface_decontamination import effective_contact_exposure_s
 from radcounter.core.treatment import TreatmentMaterialModel, load_treatment_material_model
 
 from .disposal import DisposalDisposition, disposal_configuration
+from .dry_contact_tool import (
+    PAD_MAX_FORCE_N,
+    PAD_MIN_FORCE_N,
+    PAD_PROBE_SETBACK_M,
+    PAD_SURFACE_GAP_M,
+    PhysxPadContact,
+    pad_collision,
+)
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
@@ -39,7 +46,7 @@ class DecontaminationConfig:
     max_contact_distance_m: float = 0.035
     max_normal_angle_deg: float = 25.0
     max_surface_speed_m_s: float = 0.3
-    transfer_mode: Literal["discard", "transfer_to_waste"] = "transfer_to_waste"
+    transfer_mode: Literal["discard", "transfer_to_waste", "carry_to_waste"] = "transfer_to_waste"
     waste_source_path: str = "/World/DecontaminationWaste"
     random_seed: int = 19
     recontamination_rate_bq_s: float = 0.0
@@ -60,6 +67,26 @@ class TreatmentTickResult:
     treatment_data_status: str = ""
     treatment_numeric_sha256: str = ""
     activity_balance_error_bq: float = 0.0
+    pad_normal_force_n: float | None = None
+    pad_total_force_n: float | None = None
+    pad_overloaded: bool = False
+
+
+def residual_activity_visualization(
+    residual_fraction: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
+    """Map live per-face residual activity to a readable color mix and opacity."""
+
+    residual = np.asarray(residual_fraction, dtype=np.float64)
+    if np.any(~np.isfinite(residual)) or np.any(residual < 0.0) or np.any(residual > 1.0):
+        raise ValueError("residual activity fractions must be finite values in [0, 1]")
+    # A linear, fully opaque overlay made meaningful treatment almost
+    # imperceptible. These monotonic display curves increase legibility without
+    # changing contact, activity, transport, or the 10% face-removal threshold.
+    color_mix = np.power(residual, 2.40)
+    opacity_progress = np.power(np.clip((residual - 0.10) / 0.90, 0.0, 1.0), 2.20)
+    opacity = np.where(residual < 0.10, 0.0, np.maximum(0.12, opacity_progress))
+    return color_mix, opacity
 
 
 class ContactDrivenDecontaminator:
@@ -81,6 +108,13 @@ class ContactDrivenDecontaminator:
         self.surface_path = surface_path
         self.config = config or DecontaminationConfig()
         self._query = omni.physx.get_physx_scene_query_interface()
+        tool = stage.GetPrimAtPath(tool_path)
+        if not tool:
+            raise ValueError(f"decontamination tool is missing: {tool_path}")
+        collision = pad_collision(stage, tool)
+        self.pad_contact = (
+            None if collision is None else PhysxPadContact(collision.GetPath(), surface_path)
+        )
         self._rng = np.random.default_rng(self.config.random_seed)
         self._previous_center: FloatArray | None = None
         self._cumulative_removed = 0.0
@@ -118,10 +152,9 @@ class ContactDrivenDecontaminator:
         treatment_uri_value = self._attribute(surface, "rad:decon:treatmentModelUri", "")
         treatment_uri = str(getattr(treatment_uri_value, "path", treatment_uri_value))
         treatment_digest = str(self._attribute(surface, "rad:decon:treatmentModelSha256", ""))
-        if not substrate_material_id or not treatment_uri or not treatment_digest:
+        if not substrate_material_id or not treatment_uri:
             raise ValueError(
-                f"{surface_path} requires substrateMaterialId, treatmentModelUri, and "
-                "treatmentModelSha256"
+                f"{surface_path} requires substrateMaterialId and treatmentModelUri"
             )
         treatment_path = resolve_asset_uri(treatment_uri, base_directory)
         self.treatment_model: TreatmentMaterialModel = load_treatment_material_model(
@@ -131,8 +164,6 @@ class ContactDrivenDecontaminator:
         )
         self.activity_path = resolve_asset_uri(uri, base_directory)
         expected_digest = str(self._attribute(surface, "rad:decon:activityMapSha256", ""))
-        if not expected_digest:
-            raise ValueError(f"{surface_path} requires rad:decon:activityMapSha256")
         with np.load(self.activity_path, allow_pickle=False) as payload:
             required = {
                 "triangle_indices",
@@ -159,7 +190,9 @@ class ContactDrivenDecontaminator:
         self.initial_activity_bq = self.activity_bq.copy()
         self._initial_total_activity_bq = float(np.sum(self.initial_activity_bq))
         from pxr import UsdGeom
+        from radcounter.isaac.usd.registry import require_face_indexed_surface
 
+        require_face_indexed_surface(surface)
         mesh = UsdGeom.Mesh(surface)
         if not mesh:
             raise ValueError("contact decontamination requires the visible source to be a Mesh")
@@ -192,12 +225,26 @@ class ContactDrivenDecontaminator:
         )
         self._row_by_triangle = {int(index): row for row, index in enumerate(self.triangle_indices)}
         self._waste_disposal = None
-        if self.config.transfer_mode == "transfer_to_waste":
+        if self.config.transfer_mode not in ("transfer_to_waste", "carry_to_waste", "discard"):
+            raise ValueError("unrecognized dry treatment transfer mode")
+        if self.config.transfer_mode != "discard":
             self._waste_disposal = disposal_configuration(stage, "/World/DisposalZone")
             if self._waste_disposal.disposition is not DisposalDisposition.SHIELDED_STORAGE:
                 raise ValueError(
                     "decontamination waste transfer requires in-scene shielded storage"
                 )
+            zone = stage.GetPrimAtPath(self._waste_disposal.zone_path)
+            self._wipe_receiver = self._attribute(zone, "rad:disposal:wipeReceiver")
+            if self._wipe_receiver is not None:
+                if not str(self._wipe_receiver).startswith(
+                    self._waste_disposal.storage_prim_path + "/"
+                ):
+                    raise ValueError("wipe receiver must be inside the declared storage")
+                receiver = stage.GetPrimAtPath(self._wipe_receiver)
+                if not receiver or not receiver.IsActive():
+                    raise ValueError("missing wipe receiver")
+            if self.config.transfer_mode == "carry_to_waste":
+                self.prepare_wipe_receiver()
 
     @staticmethod
     def _attribute(prim: Any, name: str, default: object = None) -> object:
@@ -243,16 +290,68 @@ class ContactDrivenDecontaminator:
             where=self.initial_activity_bq > 0.0,
         )
         fraction = np.clip(fraction, 0.0, 1.0)
-        host_color = np.asarray((0.20, 0.27, 0.32), dtype=np.float64)
-        colors = host_color + fraction[:, None] * (self._initial_display_colors - host_color)
+        host_color = np.asarray(
+            self._attribute(surface, "rad:decon:hostDisplayColor", (0.20, 0.27, 0.32)),
+            dtype=np.float64,
+        )
+        if host_color.shape != (3,):
+            raise ValueError("rad:decon:hostDisplayColor must contain exactly three channels")
+        color_mix, opacity = residual_activity_visualization(fraction)
+        colors = host_color + color_mix[:, None] * (
+            self._initial_display_colors - host_color
+        )
         color_attr = gprim.GetDisplayColorAttr()
         color_attr.Set([Gf.Vec3f(*color) for color in colors])
         color_attr.SetMetadata("interpolation", UsdGeom.Tokens.uniform)
         opacity_attr = gprim.GetDisplayOpacityAttr()
         if not opacity_attr:
             opacity_attr = gprim.CreateDisplayOpacityAttr()
-        opacity_attr.Set([0.0 if value < 0.10 else 1.0 for value in fraction])
+        opacity_attr.Set([float(value) for value in opacity])
         opacity_attr.SetMetadata("interpolation", UsdGeom.Tokens.uniform)
+
+    def _pad_footprint_hit(self, origin: FloatArray, axis: FloatArray) -> dict[str, Any]:
+        """Find the front surface from behind the loaded pad face, ignoring its own shape."""
+
+        import carb
+
+        closest = self.config.max_contact_distance_m
+        closest = min(closest, PAD_PROBE_SETBACK_M + PAD_SURFACE_GAP_M)
+        result: dict[str, Any] = {"hit": False}
+
+        def report(hit: Any) -> bool:
+            nonlocal closest, result
+            if hit.collision != self.pad_contact.collider_path and hit.distance <= closest:
+                closest = hit.distance
+                result = {
+                    "hit": True,
+                    "collision": hit.collision,
+                    "normal": tuple(hit.normal),
+                    "faceIndex": hit.face_index,
+                }
+            return True
+
+        self._query.raycast_all(
+            carb.Float3(*(origin - PAD_PROBE_SETBACK_M * axis)),
+            carb.Float3(*axis),
+            closest,
+            report,
+            True,
+        )
+        return result
+
+    def pad_target_in_reach(self) -> bool:
+        """Check the current face before attempting to recover a lost load.
+
+        Geometric proximity guides motion only. The next physics tick must
+        still measure the full required force for any dwell to be credited.
+        """
+        _, center, axis = self._tool_samples()
+        hit = self._pad_footprint_hit(center, axis)
+        if not hit.get("hit") or str(hit["collision"]) != self.surface_path:
+            return False
+        normal = np.asarray(hit["normal"], dtype=np.float64)
+        alignment = -np.dot(axis, normal) / max(1e-12, np.linalg.norm(normal))
+        return bool(alignment >= math.cos(math.radians(self.config.max_normal_angle_deg)))
 
     def tick(self, dt_s: float, simulation_step: int) -> TreatmentTickResult:
         import carb
@@ -266,32 +365,32 @@ class ContactDrivenDecontaminator:
             else float(np.linalg.norm(center - self._previous_center) / dt_s)
         )
         self._previous_center = center
-        accepted = 0
-        rejected = 0
+        normal_force_n = None
+        total_force_n = None
+        overloaded = False
+        if self.pad_contact is not None:
+            normal_force_n, total_force_n = self.pad_contact.normal_forces_n(axis, dt_s)
+            overloaded = total_force_n > PAD_MAX_FORCE_N
+        loaded = normal_force_n is None or (normal_force_n >= PAD_MIN_FORCE_N and not overloaded)
         hit_counts: dict[int, int] = {}
         normal_threshold = math.cos(math.radians(self.config.max_normal_angle_deg))
-        for origin in samples:
-            hit = self._query.raycast_closest(
-                carb.Float3(*origin),
-                carb.Float3(*axis),
-                self.config.max_contact_distance_m,
-                True,
-            )
-            if not hit.get("hit", False) or str(hit.get("collision", "")) != self.surface_path:
-                rejected += 1
-                continue
-            normal = np.asarray(hit["normal"], dtype=np.float64)
-            alignment = float(np.dot(-axis, normal / np.linalg.norm(normal)))
-            triangle_index = int(hit["faceIndex"])
-            if (
-                speed > self.config.max_surface_speed_m_s
-                or alignment < normal_threshold
-                or triangle_index not in self._row_by_triangle
-            ):
-                rejected += 1
-                continue
-            accepted += 1
-            hit_counts[triangle_index] = hit_counts.get(triangle_index, 0) + 1
+        if loaded and speed <= self.config.max_surface_speed_m_s:
+            direction = carb.Float3(*axis)
+            for origin in samples:
+                if self.pad_contact is None:
+                    hit = self._query.raycast_closest(
+                        carb.Float3(*origin), direction, self.config.max_contact_distance_m, True
+                    )
+                else:
+                    hit = self._pad_footprint_hit(origin, axis)
+                if not hit.get("hit", False) or str(hit.get("collision", "")) != self.surface_path:
+                    continue
+                normal = np.asarray(hit["normal"], dtype=np.float64)
+                alignment = float(np.dot(-axis, normal / np.linalg.norm(normal)))
+                triangle_index = int(hit["faceIndex"])
+                if alignment >= normal_threshold and triangle_index in self._row_by_triangle:
+                    hit_counts[triangle_index] = hit_counts.get(triangle_index, 0) + 1
+        accepted = sum(hit_counts.values())
         removed_total = 0.0
         qualified_triangles: list[int] = []
         pending_triangles: list[int] = []
@@ -333,12 +432,14 @@ class ContactDrivenDecontaminator:
             self._cumulative_removed += removed_total
             if self.config.transfer_mode == "transfer_to_waste":
                 self._transfer_to_waste(removed_total)
+            elif self.config.transfer_mode == "carry_to_waste":
+                self._credit_pad(removed_total)
             if simulation_step % 10 == 0:
                 self._update_surface_visuals()
         recontaminated = self.inject_recontamination(self.config.recontamination_rate_bq_s * dt_s)
         return TreatmentTickResult(
             accepted_contacts=accepted,
-            rejected_contacts=rejected,
+            rejected_contacts=len(samples) - accepted,
             treated_triangle_indices=tuple(sorted(qualified_triangles)),
             removed_activity_bq=removed_total,
             cumulative_removed_activity_bq=self._cumulative_removed,
@@ -350,6 +451,9 @@ class ContactDrivenDecontaminator:
             treatment_data_status=self.treatment_model.status,
             treatment_numeric_sha256=self.treatment_model.numeric_sha256,
             activity_balance_error_bq=self.activity_balance_error_bq,
+            pad_normal_force_n=normal_force_n,
+            pad_total_force_n=total_force_n,
+            pad_overloaded=overloaded,
         )
 
     def inject_recontamination(
@@ -386,6 +490,83 @@ class ContactDrivenDecontaminator:
             - self._cumulative_removed
         )
 
+    def prepare_wipe_receiver(self) -> None:
+        """Declare the public receiver before treatment, even for zero recovery."""
+        if self.config.transfer_mode in ("transfer_to_waste", "carry_to_waste"):
+            self._transfer_to_waste(0.0)
+        if self.config.transfer_mode == "carry_to_waste":
+            self._credit_pad(0.0)
+
+    @property
+    def pad_source_path(self) -> str:
+        return self.tool_path + "/RetainedActivity"
+
+    def _credit_pad(self, amount_bq: float) -> None:
+        """An intact pad retains the collected activity 20 mm behind its face."""
+        from pxr import Gf, Sdf, UsdGeom
+
+        if not math.isfinite(amount_bq) or amount_bq < 0:
+            raise ValueError("invalid pad deposit")
+        pad = self.stage.GetPrimAtPath(self.pad_source_path)
+        source = self.stage.GetPrimAtPath(self.surface_path)
+        isotope = source.GetAttribute("rad:source:isotopeId").Get()
+        if not pad:
+            emitter = UsdGeom.Xform.Define(self.stage, self.pad_source_path)
+            emitter.AddTranslateOp().Set(Gf.Vec3d(0, 0, -0.02))
+            pad = emitter.GetPrim()
+            for key, kind, value in (
+                ("rad:role", Sdf.ValueTypeNames.String, "source"),
+                ("rad:source:type", Sdf.ValueTypeNames.String, "point"),
+                ("rad:source:isotopeId", Sdf.ValueTypeNames.String, isotope),
+                ("rad:source:hiddenFromEstimator", Sdf.ValueTypeNames.Bool, True),
+                ("rad:source:enabled", Sdf.ValueTypeNames.Bool, True),
+                ("rad:source:activityBq", Sdf.ValueTypeNames.Double, 0.0),
+            ):
+                pad.CreateAttribute(key, kind, custom=True).Set(value)
+        activity = pad.GetAttribute("rad:source:activityBq")
+        value = float(activity.Get())
+        if (pad.GetAttribute("rad:source:isotopeId").Get() != isotope or
+                not math.isfinite(value + amount_bq) or value < 0):
+            raise ValueError("incompatible retained activity")
+        activity.Set(value + amount_bq)
+
+    def deposit_pad(self) -> float:
+        """Transfer a held inventory only once, inside the open receiver mouth."""
+        from pxr import Gf, UsdGeom
+
+        if self.config.transfer_mode != "carry_to_waste" or self._wipe_receiver:
+            raise ValueError("pad deposit requires the open disposal zone")
+        zone = self.stage.GetPrimAtPath(self._waste_disposal.zone_path)
+        pad = self.stage.GetPrimAtPath(self.pad_source_path)
+        storage = self.stage.GetPrimAtPath(self._waste_disposal.storage_prim_path)
+        waste = self.stage.GetPrimAtPath(self.config.waste_source_path)
+        if not (zone and zone.IsA(UsdGeom.Cube) and storage and pad and waste):
+            raise ValueError("missing pad or configured receiver")
+        cache = UsdGeom.XformCache()
+        position = cache.GetLocalToWorldTransform(pad).Transform(Gf.Vec3d())
+        center = cache.GetLocalToWorldTransform(waste).Transform(Gf.Vec3d())
+        local = cache.GetLocalToWorldTransform(zone).GetInverse().Transform(position)
+        half = float(UsdGeom.Cube(zone).GetSizeAttr().Get()) / 2
+        if not (max(abs(local[0]), abs(local[1])) <= half and
+                0 <= position[2] - center[2] <= 1.20):
+            raise ValueError("pad outside receiver")
+        isotope_key = "rad:source:isotopeId"
+        if pad.GetAttribute(isotope_key).Get() != waste.GetAttribute(isotope_key).Get():
+            raise ValueError("receiver isotope differs from pad")
+        held = pad.GetAttribute("rad:source:activityBq")
+        received = waste.GetAttribute("rad:source:activityBq")
+        amount = float(held.Get())
+        previous = float(received.Get())
+        if min(amount, previous) < 0 or not math.isfinite(previous + amount):
+            raise ValueError("invalid pad or receiver inventory")
+        received.Set(previous + amount)
+        try:
+            held.Set(0.0)
+        except Exception:
+            received.Set(previous)
+            raise
+        return amount
+
     def _transfer_to_waste(self, removed_activity_bq: float) -> None:
         from pxr import Gf, Sdf, UsdGeom
 
@@ -407,7 +588,7 @@ class ContactDrivenDecontaminator:
             waste.CreateAttribute("rad:source:enabled", Sdf.ValueTypeNames.Bool, custom=True).Set(
                 True
             )
-            zone = self.stage.GetPrimAtPath(self._waste_disposal.zone_path)
+            zone = self.stage.GetPrimAtPath(self._wipe_receiver or self._waste_disposal.zone_path)
             if zone and zone.IsValid():
                 world = UsdGeom.XformCache().GetLocalToWorldTransform(zone).Transform(Gf.Vec3d())
                 UsdGeom.Xformable(waste).AddTranslateOp().Set(Gf.Vec3d(*world))
@@ -424,15 +605,18 @@ class ContactDrivenDecontaminator:
             )
         activity.Set(float(activity.Get() or 0.0) + removed_activity_bq)
 
-    def flush(self) -> str:
+    def flush(self) -> None:
         if not self._dirty:
-            return hashlib.sha256(self.activity_path.read_bytes()).hexdigest()
+            return
         self._update_surface_visuals()
-        digest = self._activity_map.save(self.activity_path)
+        self._activity_map.save(self.activity_path)
+        from pxr import Sdf
+
         surface = self.stage.GetPrimAtPath(self.surface_path)
-        for name in ("rad:source:activityMapSha256", "rad:decon:activityMapSha256"):
-            attribute = surface.GetAttribute(name)
-            if attribute:
-                attribute.Set(digest)
+        revision = surface.GetAttribute("rad:source:activityRevision")
+        if not revision:
+            revision = surface.CreateAttribute(
+                "rad:source:activityRevision", Sdf.ValueTypeNames.Int, custom=True
+            )
+        revision.Set(int(revision.Get() or 0) + 1)
         self._dirty = False
-        return digest

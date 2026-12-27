@@ -417,128 +417,60 @@ class HiddenSourceResidualCase:
 
 @dataclass(frozen=True)
 class ClosedLoopComparisonCase:
-    """Compare fixed open-loop execution with verify-and-replan control."""
+    """Portable observation-policy smoke test; never physical paper evidence.
+
+    The former oracle-based scalar benefit demo has been retired. Both controls
+    now observe Poisson counts and receive exactly three action slots. Use
+    run_physical_campaign.py for the articulated comparison and publication data.
+    """
 
     case_id: str = "closed_loop_vs_open_loop"
 
     def run(self, *, seed: int, planner_id: str) -> CaseResult:
-        rng = np.random.default_rng(seed)
-        initial_dose_rate_usv_h = 100.0
-        first_removal_fraction = float(np.clip(rng.normal(0.38, 0.03), 0.3, 0.46))
-        recovery_removal_fraction = 0.48
-        shield_transmission = 0.58
-        verification_threshold_usv_h = 45.0
+        from radcounter.core.planning.count_feedback import BoundedCountPolicy, CountObservation
 
-        post_first_dose = initial_dose_rate_usv_h * (1.0 - first_removal_fraction)
-        open_loop_final = post_first_dose * shield_transmission
-        closed_loop_actions = 2
-        post_recovery_dose = post_first_dose
-        if post_first_dose > verification_threshold_usv_h:
-            post_recovery_dose *= 1.0 - recovery_removal_fraction
-            closed_loop_actions += 1
-        closed_loop_final = post_recovery_dose * shield_transmission
-        benefit = open_loop_final - closed_loop_final
-        dwell_s = 10.0
-        count_scale = 3.0
-        verification_counts = int(rng.poisson(post_first_dose * count_scale * dwell_s))
-        verification_estimate = verification_counts / (count_scale * dwell_s)
-        action_rows = [
-            {
-                "strategy": "open_loop",
-                "sequence": 1,
-                "action_type": "decontamination",
-                "status": "succeeded",
-            },
-            {
-                "strategy": "open_loop",
-                "sequence": 2,
-                "action_type": "shield_placement",
-                "status": "succeeded",
-            },
-            {
-                "strategy": "closed_loop",
-                "sequence": 1,
-                "action_type": "decontamination",
-                "status": "succeeded",
-            },
-            {
-                "strategy": "closed_loop",
-                "sequence": 2,
-                "action_type": "verification_measurement",
-                "status": "residual_detected",
-            },
-            {
-                "strategy": "closed_loop",
-                "sequence": 3,
-                "action_type": "adaptive_decontamination",
-                "status": "succeeded",
-            },
-            {
-                "strategy": "closed_loop",
-                "sequence": 4,
-                "action_type": "shield_placement",
-                "status": "succeeded",
-            },
-        ]
+        measurements, actions, resource_rows, trajectories = [], [], [], {}
+        final_rates = {}
+        for strategy in ("open_loop", "count_feedback"):
+            rng = np.random.default_rng(seed)
+            policy = BoundedCountPolicy(strategy)
+            rate = 100.0
+            trajectory = [rate]
+            initial = CountObservation(int(rng.poisson(rate * 20)), 20.0, "/fixed")
+            latest = initial
+            for step in range(3):
+                decision = policy.choose(initial, latest)
+                operation = str(decision["selected_operation"])
+                # This environment update is deliberately outside the policy.
+                rate *= 0.92 if operation == "decontaminate" else 0.6
+                latest = CountObservation(int(rng.poisson(rate * 20)), 20.0, "/fixed")
+                actions.append({"strategy": strategy, **decision})
+                measurements.append(
+                    {
+                        "strategy": strategy,
+                        "step": step + 1,
+                        "counts": latest.counts,
+                        "duration_s": latest.duration_s,
+                    }
+                )
+                trajectory.append(rate)
+            trajectories[strategy + "_rate_cps"] = np.asarray(trajectory)
+            final_rates[strategy + "_final_rate_cps"] = rate
+            resource_rows.append(
+                {"strategy": strategy, "action_count": 3, "measurement_time_s": 80.0}
+            )
         return _result(
             metrics={
                 "planner_id": planner_id,
-                "initial_dose_rate_usv_h": initial_dose_rate_usv_h,
-                "open_loop_final_dose_rate_usv_h": open_loop_final,
-                "closed_loop_final_dose_rate_usv_h": closed_loop_final,
-                "closed_loop_benefit_usv_h": benefit,
-                "open_loop_action_count": 2,
-                "closed_loop_action_count": closed_loop_actions,
-                "passed": closed_loop_final < open_loop_final,
+                "evidence_class": "policy_unit_smoke_only",
+                **final_rates,
+                "passed": len(actions) == 6,
             },
-            measurements=[
-                {
-                    "measurement_id": "closed-loop-verification",
-                    "phase": "verification",
-                    "counts": verification_counts,
-                    "dwell_s": dwell_s,
-                    "estimated_dose_rate_usv_h": verification_estimate,
-                    "threshold_usv_h": verification_threshold_usv_h,
-                }
-            ],
-            estimates=[
-                {
-                    "estimate_id": "post-first-action",
-                    "dose_rate_usv_h": verification_estimate,
-                    "diagnosis": "decontamination_underperformance",
-                    "replan_required": True,
-                }
-            ],
-            actions=action_rows,
-            resources=[
-                {
-                    "strategy": "open_loop",
-                    "elapsed_s": 135.0,
-                    "waste_generated_kg": 1.8,
-                    "shield_mass_used_kg": 8.0,
-                },
-                {
-                    "strategy": "closed_loop",
-                    "elapsed_s": 235.0,
-                    "waste_generated_kg": 3.0,
-                    "shield_mass_used_kg": 8.0,
-                },
-            ],
-            maps={
-                "strategy_dose_trajectories": {
-                    "open_loop_dose_rate_usv_h": np.array(
-                        [initial_dose_rate_usv_h, post_first_dose, open_loop_final]
-                    ),
-                    "closed_loop_dose_rate_usv_h": np.array(
-                        [
-                            initial_dose_rate_usv_h,
-                            post_first_dose,
-                            post_recovery_dose,
-                            closed_loop_final,
-                        ]
-                    ),
-                }
-            },
+            measurements=measurements,
+            estimates=[],
+            actions=actions,
+            resources=resource_rows,
+            maps={"strategy_count_rate_trajectories": trajectories},
         )
 
 

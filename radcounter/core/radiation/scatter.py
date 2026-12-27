@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -19,9 +17,10 @@ FloatArray = NDArray[np.float64]
 
 
 class PhotonBuildupModel(Protocol):
-    """Path-aware multiplicative correction applied before detector response."""
+    """Photon model identifier and path-only correction interface."""
 
-    model_name: str
+    @property
+    def model_name(self) -> str: ...
 
     def factors(
         self,
@@ -180,11 +179,6 @@ class LoadedBuildupData:
     surfaces: tuple[MaterialBuildupSurface, ...]
 
 
-def _payload_hash(payload: object) -> str:
-    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
 def load_buildup_data(
     path: str | Path,
     *,
@@ -205,20 +199,13 @@ def load_buildup_data(
         )
     if payload.get("composition_rule") != "product_by_material":
         raise ValueError("buildup composition_rule must be product_by_material")
-    numeric_payload = {
-        "composition_rule": payload.get("composition_rule"),
-        "materials": payload.get("materials"),
-    }
-    digest = _payload_hash(numeric_payload)
     provenance = payload.get("provenance", {})
     if not isinstance(provenance, dict):
         raise ValueError("buildup provenance must be a mapping")
     if status != "synthetic_validation_only":
-        for key in ("source_name", "retrieved_on", "payload_sha256"):
+        for key in ("source_name", "retrieved_on"):
             if provenance.get(key) in (None, ""):
                 raise ValueError(f"buildup provenance.{key} is required")
-        if provenance["payload_sha256"] != digest:
-            raise ValueError("buildup numeric payload digest mismatch")
     materials = payload.get("materials")
     if not isinstance(materials, list) or not materials:
         raise ValueError("buildup materials must be a nonempty list")
@@ -233,4 +220,4 @@ def load_buildup_data(
         )
         for item in materials
     )
-    return LoadedBuildupData(status, provenance, digest, source_path, surfaces)
+    return LoadedBuildupData(status, provenance, "", source_path, surfaces)

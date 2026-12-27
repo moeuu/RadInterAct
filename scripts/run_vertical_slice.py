@@ -46,7 +46,7 @@ def main() -> int:
             "stage": str(stage_path),
             "truth_source_paths": [source.prim_path for source in simulation.sources],
             "belief_source_paths": list(simulation.belief_source_paths),
-            **measurement_payload(records),
+            **measurement_payload(records, evaluation=True),
         }
         serialized = json.dumps(payload, indent=2) + "\n"
         if args.output:

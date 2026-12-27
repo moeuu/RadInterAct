@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
 
 from radcounter.core.models.radiation import DetectorSpec, IsotopeSpec
-from radcounter.core.radiation.backend import RayTransportBackend
+from radcounter.core.radiation.backend import AnalyticTransportBackend, RayTransportBackend
+from radcounter.core.radiation.multiple_scatter import MultipleScatterModel
 from radcounter.core.radiation.sampling import SourceSampleBatch
 from radcounter.core.radiation.scatter import PhotonBuildupModel, PrimaryOnlyPhotonModel
 
@@ -31,7 +32,7 @@ class SampledRadiationForwardModel:
 
     def __init__(
         self,
-        transport: RayTransportBackend,
+        transport: RayTransportBackend | AnalyticTransportBackend,
         *,
         minimum_distance_m: float = 0.01,
         buildup_model: PhotonBuildupModel | None = None,
@@ -43,6 +44,25 @@ class SampledRadiationForwardModel:
         self._buildup = (
             buildup_model if buildup_model is not None else PrimaryOnlyPhotonModel()
         )
+
+    def _scatter_kernels(
+        self, positions: FloatArray, samples: SourceSampleBatch,
+        isotopes: Sequence[IsotopeSpec], detector: DetectorSpec,
+    ) -> Iterator[tuple[NDArray[np.bool_], FloatArray, FloatArray]]:
+        if not isinstance(self._buildup, MultipleScatterModel):
+            raise TypeError("the sampled kernel requires multiple scattering")
+        # Keep a whole mesh in the same history budget even when some faces
+        # have been cleaned. Radiation sampling uses the original face positions.
+        groups = np.column_stack((samples.source_id_index, samples.isotope_index))
+        for src, isotope_id in np.unique(groups, axis=0):
+            selection = (groups[:, 0] == src) & (groups[:, 1] == isotope_id)
+            lines = isotopes[isotope_id].emission_lines
+            primary, corrected = self._buildup.kernel(
+                self._transport, samples.positions_world_m[selection], positions,
+                [line.energy_keV for line in lines], [line.photons_per_decay for line in lines],
+                detector, self._minimum_distance_m,
+            )
+            yield selection, primary, corrected
 
     def predict_count_rate(
         self,
@@ -63,48 +83,56 @@ class SampledRadiationForwardModel:
             raise ValueError("source sample isotope index is out of range")
         direct = np.zeros((len(positions), detector.energy_bin_count), dtype=np.float64)
         corrected_source_rate = np.zeros_like(direct)
-        for sample_index in range(source_samples.sample_count):
-            activity_bq = source_samples.activity_bq[sample_index]
-            if activity_bq == 0:
-                continue
-            isotope = isotopes[source_samples.isotope_index[sample_index]]
-            origin = source_samples.positions_world_m[sample_index]
-            origins = np.repeat(origin[None, :], len(positions), axis=0)
-            distance_m = np.maximum(
-                np.linalg.norm(positions - origins, axis=1), self._minimum_distance_m
-            )
-            geometric_factor = 1.0 / (4.0 * np.pi * distance_m**2)
-            energies = np.asarray(
-                [line.energy_keV for line in isotope.emission_lines], dtype=np.float64
-            )
-            yields = np.asarray(
-                [line.photons_per_decay for line in isotope.emission_lines],
-                dtype=np.float64,
-            )
-            transmission = self._transport.trace_transmission(origins, positions, energies)
-            paths = self._transport.trace_path_lengths(origins, positions)
-            buildup = self._buildup.factors(paths, energies)
-            if transmission.shape != buildup.shape:
-                raise ValueError("transport and buildup result dimensions do not match")
-            primary_fluence = (
-                activity_bq
-                * yields[None, :]
-                * geometric_factor[:, None]
-                * transmission
-            )
-            corrected_fluence = primary_fluence * buildup
-            for line_index, line in enumerate(isotope.emission_lines):
-                effective_area_m2 = detector.effective_area_m2_at(line.energy_keV)
-                if not np.any(effective_area_m2) or yields[line_index] == 0.0:
+        if isinstance(self._buildup, MultipleScatterModel):
+            for selection, primary, corrected in self._scatter_kernels(
+                positions, source_samples, isotopes, detector
+            ):
+                activity = source_samples.activity_bq[selection]
+                direct += np.einsum("s,sdb->db", activity, primary)
+                corrected_source_rate += np.einsum("s,sdb->db", activity, corrected)
+        else:
+            for sample_index in range(source_samples.sample_count):
+                activity_bq = source_samples.activity_bq[sample_index]
+                if activity_bq == 0:
                     continue
-                direct += (
-                    primary_fluence[:, line_index, None]
-                    * effective_area_m2[None, :]
+                isotope = isotopes[source_samples.isotope_index[sample_index]]
+                origin = source_samples.positions_world_m[sample_index]
+                origins = np.repeat(origin[None, :], len(positions), axis=0)
+                distance_m = np.maximum(
+                    np.linalg.norm(positions - origins, axis=1), self._minimum_distance_m
                 )
-                corrected_source_rate += (
-                    corrected_fluence[:, line_index, None]
-                    * effective_area_m2[None, :]
+                geometric_factor = 1.0 / (4.0 * np.pi * distance_m**2)
+                energies = np.asarray(
+                    [line.energy_keV for line in isotope.emission_lines], dtype=np.float64
                 )
+                yields = np.asarray(
+                    [line.photons_per_decay for line in isotope.emission_lines],
+                    dtype=np.float64,
+                )
+                transmission = self._transport.trace_transmission(origins, positions, energies)
+                paths = self._transport.trace_path_lengths(origins, positions)
+                buildup = self._buildup.factors(paths, energies)
+                if transmission.shape != buildup.shape:
+                    raise ValueError("transport and buildup result dimensions do not match")
+                primary_fluence = (
+                    activity_bq
+                    * yields[None, :]
+                    * geometric_factor[:, None]
+                    * transmission
+                )
+                corrected_fluence = primary_fluence * buildup
+                for line_index, line in enumerate(isotope.emission_lines):
+                    effective_area_m2 = detector.effective_area_m2_at(line.energy_keV)
+                    if not np.any(effective_area_m2) or yields[line_index] == 0.0:
+                        continue
+                    direct += (
+                        primary_fluence[:, line_index, None]
+                        * effective_area_m2[None, :]
+                    )
+                    corrected_source_rate += (
+                        corrected_fluence[:, line_index, None]
+                        * effective_area_m2[None, :]
+                    )
         background = np.zeros_like(corrected_source_rate)
         if include_background:
             background[:] = detector.background_cps_per_bin[None, :]
@@ -135,6 +163,12 @@ class SampledRadiationForwardModel:
             (detector_count * detector.energy_bin_count, basis_samples.sample_count),
             dtype=np.float64,
         )
+        if isinstance(self._buildup, MultipleScatterModel):
+            for selection, _, corrected in self._scatter_kernels(
+                detector_positions_world_m, basis_samples, isotopes, detector
+            ):
+                matrix[:, selection] = corrected.reshape(len(corrected), -1).T
+            return matrix
         unit_activity = np.zeros(basis_samples.sample_count, dtype=np.float64)
         for column in range(basis_samples.sample_count):
             unit_activity[column] = 1.0

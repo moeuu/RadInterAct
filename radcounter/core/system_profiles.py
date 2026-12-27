@@ -28,7 +28,7 @@ class _FrozenModel(BaseModel):
 class EnvironmentSpawnAnchor(_FrozenModel):
     """A curated, environment-relative pose that keeps catalog robots operable."""
 
-    kind: Literal["ground_robot", "aerial_robot", "work_surface", "camera"]
+    kind: Literal["ground_robot", "aerial_robot", "work_surface", "camera", "receiver", "detector"]
     translation_m: tuple[float, float, float]
     yaw_deg: float = 0.0
     description: str = ""
@@ -176,6 +176,16 @@ class ResolvedSystemSelection:
         return self.profile.application_mode == "configurable" or self.has_overrides
 
     @property
+    def interactive_scatter_default(self) -> bool:
+        """Use multiple scattering only for the bundled, resident interactive scenes."""
+        bundled = repository_root() / "configs/scenarios/vertical_slice.runtime.json"
+        return (
+            self.environment_id in {"vertical-slice", "fukushima-daiichi"}
+            and not self.environment_config.streaming.enabled
+            and self.runtime_config_path.resolve() == bundled.resolve()
+        )
+
+    @property
     def environment_source_path(self) -> Path | None:
         parsed = urlparse(self.environment_config.uri)
         if parsed.scheme in {"http", "https"}:
@@ -269,7 +279,7 @@ def default_catalog_path() -> Path:
     override = os.environ.get("RADCOUNTER_SYSTEM_CATALOG")
     if override:
         return Path(override).expanduser().resolve()
-    return repository_root() / DEFAULT_CATALOG_RELATIVE_PATH
+    return (repository_root() / DEFAULT_CATALOG_RELATIVE_PATH).resolve()
 
 
 def default_selection_path() -> Path:

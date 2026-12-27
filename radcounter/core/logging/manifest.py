@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import platform
@@ -42,7 +41,6 @@ def build_manifest(
         "machine": platform.machine(),
         "packages": packages,
         "run_seed": run_seed,
-        "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
         "isaac_sim_version": None,
         "embree_version": None,
     }

@@ -923,13 +923,11 @@ def test_product_runtime_and_command_surface_artifacts_exist() -> None:
         ROOT / "source/extensions/radcounter.isaac/radcounter/isaac/ui/dashboard.py"
     ).read_text(encoding="utf-8")
     run_gui = (ROOT / "scripts/run_gui.py").read_text(encoding="utf-8")
-    run_gui_validation = (ROOT / "scripts/run_gui_validation.py").read_text(encoding="utf-8")
     notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-    assert "NATURAL LANGUAGE COMMAND" in dashboard
+    assert "Robot command (English)" in dashboard
     assert "def bind_workflow" in dashboard
     assert "execute_natural_language_step" in dashboard
     assert '"--interactive"' in run_gui
-    assert '"extra_args"' not in run_gui_validation
     assert "subscribe_value_changed_fn" in dashboard
     assert "model=self._command_status" not in dashboard
     assert "update_navigation_progress" in dashboard

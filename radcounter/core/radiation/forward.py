@@ -9,7 +9,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from radcounter.core.models.radiation import DetectorSpec, IsotopeSpec, PointSourceState
-from radcounter.core.radiation.backend import RayTransportBackend
+from radcounter.core.radiation.backend import AnalyticTransportBackend, RayTransportBackend
+from radcounter.core.radiation.multiple_scatter import MultipleScatterModel
 from radcounter.core.radiation.scatter import PhotonBuildupModel, PrimaryOnlyPhotonModel
 
 FloatArray = NDArray[np.float64]
@@ -26,11 +27,11 @@ class CountRatePrediction:
 
 
 class RadiationForwardModel:
-    """Energy-binned primary transport with an explicit buildup correction."""
+    """Energy-binned photon transport with optional energy redistribution."""
 
     def __init__(
         self,
-        transport: RayTransportBackend,
+        transport: RayTransportBackend | AnalyticTransportBackend,
         *,
         minimum_distance_m: float = 0.01,
         buildup_model: PhotonBuildupModel | None = None,
@@ -50,7 +51,7 @@ class RadiationForwardModel:
         isotopes: Mapping[str, IsotopeSpec],
         detector: DetectorSpec,
     ) -> CountRatePrediction:
-        """Predict direct plus background count rates for stationary poses."""
+        """Predict detector count rates and their primary and background components."""
 
         positions = np.asarray(detector_positions_world_m, dtype=np.float64)
         if positions.ndim != 2 or positions.shape[1:] != (3,):
@@ -64,6 +65,16 @@ class RadiationForwardModel:
                 isotope = isotopes[source.isotope_id]
             except KeyError as exc:
                 raise KeyError(f"missing isotope specification: {source.isotope_id}") from exc
+            if isinstance(self._buildup, MultipleScatterModel):
+                first, total = self._buildup.kernel(
+                    self._transport, source.position_world_m[None, :], positions,
+                    [line.energy_keV for line in isotope.emission_lines],
+                    [line.photons_per_decay for line in isotope.emission_lines],
+                    detector, self._minimum_distance_m,
+                )
+                direct += source.activity_bq * first[0]
+                corrected_source_rate += source.activity_bq * total[0]
+                continue
             origins = np.repeat(source.position_world_m[None, :], len(positions), axis=0)
             distance_m = np.maximum(
                 np.linalg.norm(positions - origins, axis=1), self._minimum_distance_m

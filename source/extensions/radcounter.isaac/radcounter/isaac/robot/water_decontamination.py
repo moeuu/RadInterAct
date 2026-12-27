@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,8 +118,8 @@ class MeshWaterDecontaminator:
         )
         uri = str(getattr(uri_value, "path", uri_value))
         map_sha256 = str(self._attribute(surface, "rad:decon:activityMapSha256", ""))
-        if not uri or not map_sha256:
-            raise ValueError("water treatment requires an activity-map URI and SHA256")
+        if not uri:
+            raise ValueError("water treatment requires an activity-map URI")
         self.activity_path = resolve_asset_uri(uri, base_directory)
         with np.load(self.activity_path, allow_pickle=False) as payload:
             required = {
@@ -150,6 +149,9 @@ class MeshWaterDecontaminator:
             expected_file_sha256=treatment_sha256,
             expected_substrate_material_id=substrate,
         )
+        from radcounter.isaac.usd.registry import require_face_indexed_surface
+
+        require_face_indexed_surface(surface)
         mesh = UsdGeom.Mesh(surface)
         if not mesh:
             raise ValueError("water treatment requires a visible USD Mesh")
@@ -360,14 +362,17 @@ class MeshWaterDecontaminator:
         attribute.Set([Gf.Vec3f(*color) for color in colors])
         attribute.SetMetadata("interpolation", UsdGeom.Tokens.uniform)
 
-    def flush(self) -> str:
+    def flush(self) -> None:
         if not self._dirty:
-            return hashlib.sha256(self.activity_path.read_bytes()).hexdigest()
-        digest = self.activity_map.save(self.activity_path)
+            return
+        self.activity_map.save(self.activity_path)
+        from pxr import Sdf
+
         surface = self.stage.GetPrimAtPath(self.surface_path)
-        for name in ("rad:source:activityMapSha256", "rad:decon:activityMapSha256"):
-            attribute = surface.GetAttribute(name)
-            if attribute:
-                attribute.Set(digest)
+        revision = surface.GetAttribute("rad:source:activityRevision")
+        if not revision:
+            revision = surface.CreateAttribute(
+                "rad:source:activityRevision", Sdf.ValueTypeNames.Int, custom=True
+            )
+        revision.Set(int(revision.Get() or 0) + 1)
         self._dirty = False
-        return digest

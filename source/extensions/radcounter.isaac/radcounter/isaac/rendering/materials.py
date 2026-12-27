@@ -82,7 +82,9 @@ class NuclearPbrMaterialLibrary:
                 continue
             relation = prim.GetRelationship("material:binding")
             has_binding = bool(relation and relation.GetTargets())
-            material_attr = prim.GetAttribute("rad:material:id")
+            material_attr = prim.GetAttribute("rad:visual:materialId")
+            if not material_attr or not material_attr.HasValue():
+                material_attr = prim.GetAttribute("rad:material:id")
             material_id = material_attr.Get() if material_attr and material_attr.HasValue() else ""
             candidates = rule_list or tuple(
                 MaterialBindingRuleConfig(pattern=value, material_id=value)

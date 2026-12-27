@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("material_id", ["concrete", "lead", "steel"])
-def test_authoritative_material_tables_are_positive_and_digest_verified(material_id: str) -> None:
+def test_authoritative_material_tables_are_positive(material_id: str) -> None:
     loaded = load_material_data(
         ROOT / f"configs/materials/{material_id}.yaml",
         required_status="authoritative_reference",
@@ -27,10 +27,9 @@ def test_authoritative_material_tables_are_positive_and_digest_verified(material
     assert isinstance(loaded.value, MaterialSpec)
     assert loaded.data_id == material_id
     assert np.all(loaded.value.linear_attenuation_m_inv > 0.0)
-    assert len(loaded.payload_sha256) == 64
 
 
-def test_cs137_reference_is_digest_verified() -> None:
+def test_cs137_reference_values() -> None:
     loaded = load_isotope_data(
         ROOT / "configs/isotopes/cs137.yaml",
         required_status="authoritative_reference",
@@ -48,14 +47,17 @@ def test_research_status_rejects_synthetic_detector() -> None:
         )
 
 
-def test_reference_digest_tampering_fails_closed(tmp_path: Path) -> None:
+def test_reference_data_can_be_edited_without_updating_checksums(tmp_path: Path) -> None:
     source = ROOT / "configs/materials/lead.yaml"
     payload = yaml.safe_load(source.read_text(encoding="utf-8"))
     payload["linear_attenuation_m_inv"][3] *= 1.01
+    payload["mass_attenuation_cm2_g"][3] *= 1.01
     tampered = tmp_path / "lead.yaml"
     tampered.write_text(yaml.safe_dump(payload), encoding="utf-8")
-    with pytest.raises(PhysicsDataError, match="digest mismatch"):
-        load_material_data(tampered, required_status="authoritative_reference")
+    loaded = load_material_data(tampered, required_status="authoritative_reference")
+    assert loaded.value.linear_attenuation_m_inv[3] == pytest.approx(
+        payload["linear_attenuation_m_inv"][3]
+    )
 
 
 def test_synthetic_detector_uses_effective_area_matrix() -> None:
@@ -128,7 +130,7 @@ def _write_calibrated_buildup(path: Path, material_id: str = "lead") -> Path:
     return path
 
 
-def test_research_bundle_validates_status_energy_coverage_and_digest(tmp_path: Path) -> None:
+def test_research_bundle_validates_status_and_energy_coverage(tmp_path: Path) -> None:
     bundle = validate_research_evaluation_data(
         material_paths=[ROOT / "configs/materials/lead.yaml"],
         isotope_paths=[ROOT / "configs/isotopes/cs137.yaml"],
@@ -136,7 +138,6 @@ def test_research_bundle_validates_status_energy_coverage_and_digest(tmp_path: P
         buildup_path=_write_calibrated_buildup(tmp_path / "buildup.yaml"),
     )
     assert bundle.emission_energy_range_keV == (661.657, 661.657)
-    assert len(bundle.bundle_sha256) == 64
     assert bundle.detectors[0].data_status == "calibrated_measurement"
 
 

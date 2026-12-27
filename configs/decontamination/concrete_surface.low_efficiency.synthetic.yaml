@@ -1,0 +1,21 @@
+schema_version: 1
+model_id: concrete-surface-low-efficiency-stress-test
+substrate_material_id: concrete
+status: synthetic_validation_only
+dry_contact:
+  rate_constant_s_inv: 0.9
+  efficiency_mean: 0.25
+  efficiency_std: 0.04
+water_jet:
+  removal_coefficient_m2_per_l: 0.80
+  washability_mean: 1.0
+  washability_std: 0.08
+  activity_capture_fraction: 0.70
+  runoff_redeposition_fraction: 0.35
+provenance:
+  parameter_definition_date: '2026-11-17'
+  source: declared low-efficiency simulation condition; not measurement data
+  calibration_method: assumed stress-test parameterization
+  units:
+    rate_constant: s^-1
+    removal_coefficient: m^2/L

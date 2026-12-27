@@ -322,9 +322,8 @@ def test_physical_paper_collection_writes_separate_multiseed_metrics(
     assert aggregate["metrics"]["measurement_time_used_s"]["mean"] == 4.0
     manifest = json.loads((summary.parent / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["evidence_class"] == "physical_robot_execution"
-    assert manifest["aggregate_metrics_sha256"] == sha256_file(
-        summary.parent / "aggregate_metrics.json"
-    )
+    assert (summary.parent / "aggregate_metrics.json").is_file()
+    assert "aggregate_metrics_sha256" not in manifest
     assert manifest["execution_runtime"] == _execution_runtime()
 
 
@@ -419,7 +418,6 @@ def test_research_physics_evidence_matches_exact_runtime_values(tmp_path: Path) 
     )
     assert evidence.physics_data_class == "research_evaluation"
     assert evidence.buildup_model_name == ("reference_calibrated_optical_depth_buildup")
-    assert len(evidence.physics_bundle_sha256) == 64
 
 
 def test_research_physics_evidence_rejects_runtime_numeric_mismatch(

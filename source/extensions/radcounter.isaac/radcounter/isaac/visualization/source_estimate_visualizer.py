@@ -34,7 +34,7 @@ class SourceEstimateVisualizer:
         if np.any(activity < 0.0):
             raise ValueError("source activity must be nonnegative")
         colors = sequential_color(activity, logarithmic=True)
-        widths = np.full(len(positions), 0.18, dtype=np.float64)
+        widths = np.full(len(positions), 0.09, dtype=np.float64)
         estimate = author_points(
             self.stage,
             self.estimate_path,
@@ -43,7 +43,7 @@ class SourceEstimateVisualizer:
             widths_m=widths,
             data_class="belief_source_activity_bq",
         )
-        from pxr import Sdf
+        from pxr import Gf, Sdf, UsdGeom, Vt
 
         estimate.CreateAttribute(
             "rad:visualization:activityBq", Sdf.ValueTypeNames.DoubleArray, custom=True
@@ -56,6 +56,8 @@ class SourceEstimateVisualizer:
             return self.estimate_path, None
         if position_standard_deviation_m is not None:
             standard_deviation = np.asarray(position_standard_deviation_m, dtype=np.float64)
+            if np.any(standard_deviation < 0):
+                raise ValueError("position uncertainties must be nonnegative")
             if standard_deviation.shape == (len(positions), 3):
                 radial = np.linalg.norm(standard_deviation, axis=1)
             elif standard_deviation.shape == (len(positions),):
@@ -64,7 +66,12 @@ class SourceEstimateVisualizer:
                 raise ValueError("position uncertainty must be N or N x 3")
             data_class = "belief_position_uncertainty_2sigma_m"
             attribute_name = "rad:visualization:standardDeviationM"
-            uncertainty_widths = np.maximum(0.04, 2.0 * radial)
+            # Hollow orthogonal rings, each with diameter 2 times the radial SD.
+            # They expose the estimate and robot instead of covering both.
+            phi = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+            xy = np.stack((np.cos(phi), np.sin(phi), np.zeros_like(phi)), axis=1)
+            rings = np.stack([np.roll(xy, i, axis=1) for i in range(3)])
+            lines = positions[:, None, None, :] + radial[:, None, None, None] * rings
         else:
             radial = finite_values(
                 activity_standard_deviation_bq,
@@ -73,18 +80,28 @@ class SourceEstimateVisualizer:
             )
             data_class = "belief_activity_uncertainty_bq"
             attribute_name = "rad:visualization:activityStandardDeviationBq"
-            maximum = max(float(np.max(radial)), np.finfo(np.float64).eps)
-            uncertainty_widths = 0.08 + 0.42 * radial / maximum
+            # Activity uncertainty is not spatial extent. Plot a vertical
+            # bar above the estimate, scaled relative to the largest SD.
+            maximum = max(float(np.max(radial, initial=0.0)), np.finfo(np.float64).eps)
+            lines = np.repeat(positions[:, None, :], 12, axis=1)
+            lines[:, :, 2] += 0.05 + np.linspace(0, 0.32, 12) * radial[:, None] / maximum
         if np.any(~np.isfinite(radial)) or np.any(radial < 0.0):
             raise ValueError("source uncertainty must be finite and nonnegative")
-        uncertainty = author_points(
-            self.stage,
-            self.uncertainty_path,
-            positions,
-            colors_rgb=np.tile((0.95, 0.72, 0.18), (len(positions), 1)),
-            widths_m=uncertainty_widths,
-            data_class=data_class,
-        )
+        # A single point cloud gives the same marker in Kit and usdview.
+        # It also avoids an unsupported curve array during Fabric population.
+        dots = UsdGeom.Points.Define(self.stage, self.uncertainty_path)
+        vertices = np.ascontiguousarray(lines.reshape(-1, 3), dtype=np.float32)
+        dots.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices))
+        dots.CreateWidthsAttr([0.016])
+        dots.SetWidthsInterpolation(UsdGeom.Tokens.constant)
+        dots.CreateDisplayColorPrimvar(UsdGeom.Tokens.constant).Set([Gf.Vec3f(0.95, 0.72, 0.18)])
+        uncertainty = dots.GetPrim()
+        uncertainty.CreateAttribute(
+            "rad:visualization:dataClass", Sdf.ValueTypeNames.String, custom=True
+        ).Set(data_class)
+        uncertainty.CreateAttribute(
+            "rad:visualization:annotationOnly", Sdf.ValueTypeNames.Bool, custom=True
+        ).Set(True)
         uncertainty.CreateAttribute(
             attribute_name,
             Sdf.ValueTypeNames.DoubleArray,

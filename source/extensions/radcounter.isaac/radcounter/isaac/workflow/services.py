@@ -26,6 +26,7 @@ from radcounter.core.planning.models import ObjectiveWeights, PlanningContext
 from radcounter.core.workflow.coordinator import TaskMetrics
 
 from ..planning.scene_candidates import IsaacActionCandidateGenerator
+from ..runtime.simulation import PublicExposure
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,12 @@ class PublicMeasurement:
     duration_s: float
     counts: int
     measured_rate_cps: float
+    started_sim_s: float | None = None
+    completed_sim_s: float | None = None
+    integration_rule: str = "stationary_snapshot"
+    counts_per_bin: tuple[int, ...] | None = None
+    energy_bin_edges_keV: tuple[float, ...] | None = None
+    public_exposure: PublicExposure | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -45,6 +52,17 @@ class PublicMeasurement:
             "duration_s": self.duration_s,
             "counts": self.counts,
             "measured_rate_cps": self.measured_rate_cps,
+            "started_sim_s": self.started_sim_s,
+            "completed_sim_s": self.completed_sim_s,
+            "integration_rule": self.integration_rule,
+            **(
+                {
+                    "counts_per_bin": list(self.counts_per_bin),
+                    "energy_bin_edges_keV": list(self.energy_bin_edges_keV),
+                }
+                if self.counts_per_bin is not None and self.energy_bin_edges_keV is not None
+                else {}
+            ),
         }
 
 
@@ -103,6 +121,8 @@ SimulationClock = Callable[[], float]
 class IsaacWorkflowServices:
     """Execute Core workflow transitions without exposing simulator Truth."""
 
+    DEFAULT_PLACEMENT_TOLERANCE_M = 0.15
+
     def __init__(
         self,
         radiation_simulation: Any,
@@ -122,6 +142,12 @@ class IsaacWorkflowServices:
         simulation_time_s: SimulationClock,
         physics_dt_s: float = 1.0 / 60.0,
         artifact_path: str | Path | None = None,
+        measurement_runner: Callable[[float], tuple[Any, ...]] | None = None,
+        charge_actual_execution_time: bool = False,
+        execution_perturbation: Callable[
+            [CountermeasureAction], tuple[CountermeasureAction, Mapping[str, object] | None]
+        ]
+        | None = None,
     ) -> None:
         if physics_dt_s <= 0:
             raise ValueError("physics_dt_s must be positive")
@@ -152,15 +178,20 @@ class IsaacWorkflowServices:
         self.reestimate_after_verification = bool(reestimate_after_verification)
         self.simulation_time_s = simulation_time_s
         self.physics_dt_s = physics_dt_s
+        self.measurement_runner = measurement_runner
+        self.charge_actual_execution_time = charge_actual_execution_time
+        self.execution_perturbation = execution_perturbation
         self.artifact_path = None if artifact_path is None else Path(artifact_path)
         self.revision = RevisionState()
         self.last_measurement: tuple[PublicMeasurement, ...] = ()
         self.last_verification: tuple[PublicMeasurement, ...] = ()
+        self.latest_observation: tuple[PublicMeasurement, ...] = ()
         self.last_prediction: object | None = None
         self.last_diagnosis: object | None = None
         self.last_action: CountermeasureAction | None = None
         self.last_belief: BeliefState | None = None
         self.last_candidates = ()
+        self._parked_wipe = None
 
     @staticmethod
     def _public(records: tuple[Any, ...]) -> tuple[PublicMeasurement, ...]:
@@ -171,6 +202,18 @@ class IsaacWorkflowServices:
                 duration_s=float(record.duration_s),
                 counts=int(record.counts),
                 measured_rate_cps=float(record.measured_rate_cps),
+                started_sim_s=getattr(record, "started_sim_s", None),
+                completed_sim_s=getattr(record, "completed_sim_s", None),
+                integration_rule=getattr(record, "integration_rule", "stationary_snapshot"),
+                counts_per_bin=(
+                    tuple(map(int, record.counts_per_bin))
+                    if getattr(record, "counts_per_bin", None) is not None else None
+                ),
+                energy_bin_edges_keV=(
+                    tuple(map(float, record.energy_bin_edges_keV))
+                    if getattr(record, "energy_bin_edges_keV", None) is not None else None
+                ),
+                public_exposure=getattr(record, "public_exposure", None),
             )
             for record in records
         )
@@ -194,11 +237,27 @@ class IsaacWorkflowServices:
             )
 
     async def measure(self) -> tuple[PublicMeasurement, ...]:
-        duration = self.simulation.configuration.duration_s
-        records = tuple(self.simulation.measure(duration_s=duration))
-        self.last_measurement = self._public(records)
-        self._consume_measurement_time(duration)
+        self.acquire_measurement(self.simulation.configuration.duration_s)
         return self.last_measurement
+
+    def acquire_measurement(self, duration_s: float) -> tuple[Any, ...]:
+        """Share the physical clock and public readings between GUI and workflow."""
+        records = self._measurement_records(duration_s)
+        self.last_measurement = self._public(records)
+        self.latest_observation = self.last_measurement
+        self._consume_measurement_time(duration_s)
+        return records
+
+    def _measurement_records(self, duration_s: float) -> tuple[Any, ...]:
+        """Use physical acquisition when a host supplies its step/clock boundary."""
+
+        if not math.isfinite(duration_s) or duration_s <= 0:
+            raise ValueError("measurement duration must be finite and positive")
+        if self.resources.remaining_measurement_time_s < duration_s:
+            raise RuntimeError("measurement would exceed the remaining measurement-time budget")
+        if self.measurement_runner is not None:
+            return self.measurement_runner(duration_s)
+        return tuple(self.simulation.measure(duration_s=duration_s))
 
     def estimate(
         self,
@@ -282,14 +341,16 @@ class IsaacWorkflowServices:
         if self.controller is None:
             return _ExecutionReport(False, "countermeasure controller is not configured", {})
         parameters = action.parameters
+        pickup_route = parameters.get("pickup_base_route_m")
+        placement_route = parameters.get("placement_base_route_m")
+        if any(route is not None and len(route) == 0 for route in (pickup_route, placement_route)):
+            return _ExecutionReport(False, "no planned pickup or placement route", {})
         object_path = str(parameters.get("object_path", action.target_prim_path or ""))
         collateral_before = self._collateral_positions(object_path)
         pickup = np.asarray(parameters["pickup_base_position_m"], dtype=np.float64)
         placement = np.asarray(parameters["placement_base_position_m"], dtype=np.float64)
         pickup_yaw = parameters.get("pickup_base_yaw_rad")
         placement_yaw = parameters.get("placement_base_yaw_rad")
-        pickup_route = parameters.get("pickup_base_route_m")
-        placement_route = parameters.get("placement_base_route_m")
         plan_audit = {
             "pickup_base_position_m": pickup.tolist(),
             "placement_base_position_m": placement.tolist(),
@@ -315,7 +376,7 @@ class IsaacWorkflowServices:
                 None if action.target_pose_world is None else action.target_pose_world[:3, 3]
             ),
             placement_settle_tolerance_m=float(
-                parameters.get("placement_settle_tolerance_m", 0.15)
+                parameters.get("placement_settle_tolerance_m", self.DEFAULT_PLACEMENT_TOLERANCE_M)
             ),
         )
         released_into_disposal = (
@@ -400,6 +461,8 @@ class IsaacWorkflowServices:
             return _ExecutionReport(False, "measurement robot controller is not configured", {})
         assert action.target_pose_world is not None
         route = action.parameters.get("base_route_m")
+        if route is not None and len(route) == 0:
+            return _ExecutionReport(False, "no planned route to the detector station", {})
         report = (
             self.measurement_controller.navigate_route(route)
             if route and hasattr(self.measurement_controller, "navigate_route")
@@ -417,6 +480,7 @@ class IsaacWorkflowServices:
         )
 
     def _execute_decontamination(self, action: CountermeasureAction) -> _ExecutionReport:
+        previous, self._parked_wipe = self._parked_wipe, None
         surface_path = str(action.parameters.get("surface_path", action.target_prim_path or ""))
         method = str(action.parameters.get("treatment_method", "dry_contact"))
         if method not in {"dry_contact", "water_jet"}:
@@ -430,6 +494,9 @@ class IsaacWorkflowServices:
             )
         if getattr(decontaminator, "treatment_method", None) != method:
             return _ExecutionReport(False, "registered treatment implementation mismatch", {})
+        route = action.parameters.get("pickup_base_route_m")
+        if route is not None and len(route) == 0:
+            return _ExecutionReport(False, "no planned route to the treatment surface", {})
         if method == "water_jet":
             if "clean_water_l" not in action.parameters or "wastewater_l" not in action.parameters:
                 return _ExecutionReport(False, "water resource requirements are missing", {})
@@ -455,9 +522,40 @@ class IsaacWorkflowServices:
                 requested_wastewater,
                 self.resources.remaining_wastewater_capacity_l,
             )
+        # A further pass from a stationary, cleared service pose does not
+        # require a travel fold against the wall. Never reuse after a move,
+        # an interrupted withdrawal, a new approach route or a changed goal.
+        dock = None
+        resume = reverse = False
+        if (
+            method == "dry_contact"
+            and getattr(decontaminator, "pad_contact", None) is not None
+            and hasattr(self.controller, "base_pose")
+            and action.parameters.get("pickup_base_yaw_rad") is not None
+            and "pickup_base_position_m" in action.parameters
+        ):
+            dock = (
+                surface_path,
+                *action.parameters["pickup_base_position_m"][:2],
+                action.parameters["pickup_base_yaw_rad"],
+            )
+            if (previous is not None and previous[0] == dock and route is not None
+                    and len(route) == 1 and tuple(route[0][:2]) == dock[1:3]):
+                now = np.asarray(self.controller.base_pose())
+                delta = now - previous[1]
+                resume = bool(
+                    np.linalg.norm(delta[:2]) <= 0.025
+                    and abs(math.remainder(float(delta[2]), math.tau)) <= 0.025
+                    and np.linalg.norm(now[:2] - dock[1:3]) <= 0.05
+                )
+                reverse = resume and not previous[2]
+        if getattr(decontaminator, "pad_contact", None) is not None and hasattr(
+            self.controller, "set_decon_tool_visible"
+        ):
+            self.controller.set_decon_tool_visible(True)
         collateral_before = self._collateral_positions()
         stow = None
-        if self.controller is not None and hasattr(self.controller, "stow_arm"):
+        if not resume and self.controller is not None and hasattr(self.controller, "stow_arm"):
             stow = self.controller.stow_arm()
             if not stow.success:
                 return _ExecutionReport(
@@ -466,8 +564,10 @@ class IsaacWorkflowServices:
                     {"steps": stow.steps, "stow_audit": _motion_audit(stow)},
                 )
         navigation = None
-        if self.controller is not None and "pickup_base_position_m" in action.parameters:
-            route = action.parameters.get("pickup_base_route_m")
+        if (
+            not resume and self.controller is not None
+            and "pickup_base_position_m" in action.parameters
+        ):
             navigation = (
                 self.controller.navigate_route(
                     route,
@@ -494,15 +594,20 @@ class IsaacWorkflowServices:
             report = self.controller.execute_surface_decontamination(
                 decontaminator,
                 duration,
+                **({"reverse_raster": True} if reverse else {}),
             )
-            digest = decontaminator.flush()
+            decontaminator.flush()
             self.simulation.refresh_scene_state()
             collateral_audit, collateral_violations = self._collateral_motion_audit(
                 collateral_before
             )
             success = bool(report.success) and not collateral_violations
+            if success and dock is not None and getattr(report, "retreat_succeeded", False):
+                self._parked_wipe = (dock, np.array(self.controller.base_pose()), reverse)
             treatment_details: dict[str, object] = {
                 "surface_path": surface_path,
+                "continued_at_dock": resume,
+                "reverse_raster": reverse,
                 "treatment_method": method,
                 "accepted_contacts": int(report.accepted_contacts),
                 "removed_activity_bq": float(report.removed_activity_bq),
@@ -510,11 +615,9 @@ class IsaacWorkflowServices:
                 "treated_area_coverage_fraction": float(report.coverage_fraction),
                 "treatment_model_id": decontaminator.treatment_model.model_id,
                 "treatment_data_status": decontaminator.treatment_model.status,
-                "treatment_numeric_sha256": (decontaminator.treatment_model.numeric_sha256),
                 "minimum_tool_dwell_s": float(report.minimum_tool_dwell_s),
                 "dwell_qualified_triangle_indices": list(report.dwell_qualified_triangle_indices),
                 "dwell_pending_triangle_indices": list(report.dwell_pending_triangle_indices),
-                "activity_map_sha256": digest,
                 "stow_audit": None if stow is None else _motion_audit(stow),
                 "navigation_audit": (None if navigation is None else _motion_audit(navigation)),
                 "motion_audit": _motion_audit(report),
@@ -543,7 +646,8 @@ class IsaacWorkflowServices:
                 else (
                     "unintended object motion detected during decontamination"
                     if collateral_violations
-                    else "articulated contact decontamination failed"
+                    else getattr(report, "failure_reason", None)
+                    or "articulated contact decontamination failed"
                 ),
                 treatment_details,
             )
@@ -563,7 +667,7 @@ class IsaacWorkflowServices:
             activity_balance_error_bq = float(treatment.activity_balance_error_bq)
             if self.controller is not None:
                 self.controller.stepper.step(render=False)
-        digest = decontaminator.flush()
+        decontaminator.flush()
         self.simulation.refresh_scene_state()
         treatment_details = {
             "surface_path": surface_path,
@@ -576,11 +680,9 @@ class IsaacWorkflowServices:
             / max(len(decontaminator.triangle_indices), 1),
             "treatment_model_id": decontaminator.treatment_model.model_id,
             "treatment_data_status": decontaminator.treatment_model.status,
-            "treatment_numeric_sha256": decontaminator.treatment_model.numeric_sha256,
             "minimum_tool_dwell_s": decontaminator.minimum_tool_dwell_s,
             "dwell_qualified_triangle_indices": sorted(dwell_qualified),
             "dwell_pending_triangle_indices": sorted(dwell_pending),
-            "activity_map_sha256": digest,
         }
         if method == "water_jet":
             state = decontaminator.state
@@ -611,6 +713,8 @@ class IsaacWorkflowServices:
         )
 
     def _physical_execute(self, action: CountermeasureAction) -> _ExecutionReport:
+        if action.action_type != ActionType.DECONTAMINATE:
+            self._parked_wipe = None
         if action.action_type == ActionType.MEASURE:
             return self._execute_measurement_move(action)
         if action.action_type == ActionType.DECONTAMINATE:
@@ -682,21 +786,9 @@ class IsaacWorkflowServices:
         public_details: Mapping[str, object] | None = None,
     ) -> None:
         self.resources.consume(action.resource_cost)
-        runtime = self.resources.remaining_robot_runtime_s.get(action.robot_id)
-        if runtime is not None:
-            self.resources.remaining_robot_runtime_s[action.robot_id] = max(
-                0.0, runtime - action.predicted_duration_s
-            )
+        self._consume_execution_time(action, action.predicted_duration_s, nominal=True)
         if action.action_type == ActionType.MEASURE:
             return
-        if math.isfinite(self.resources.remaining_work_time_s):
-            self.resources.remaining_work_time_s = max(
-                0.0,
-                self.resources.remaining_work_time_s - action.predicted_duration_s,
-            )
-        self.resources.remaining_countermeasure_count = max(
-            0, self.resources.remaining_countermeasure_count - 1
-        )
         # Deployment consumes one inventory unit. Repositioning an already
         # deployed physical panel consumes time, but never another panel.
         if action.action_type == ActionType.PLACE_SHIELD:
@@ -706,6 +798,29 @@ class IsaacWorkflowServices:
                 self.resources.remaining_shield_units[shield_type] = max(
                     0, self.resources.remaining_shield_units[shield_type] - units
                 )
+        self._consume_treatment_resources(action, public_details)
+
+    def _consume_execution_time(
+        self, action: CountermeasureAction, duration_s: float, *, nominal: bool
+    ) -> None:
+        if nominal == self.charge_actual_execution_time:
+            return
+        if not math.isfinite(duration_s) or duration_s < 0:
+            raise ValueError("execution duration must be finite and nonnegative")
+        runtime = self.resources.remaining_robot_runtime_s.get(action.robot_id)
+        if runtime is not None:
+            self.resources.remaining_robot_runtime_s[action.robot_id] = runtime - duration_s
+        if action.action_type == ActionType.MEASURE:
+            return
+        if math.isfinite(self.resources.remaining_work_time_s):
+            self.resources.remaining_work_time_s -= duration_s
+        self.resources.remaining_countermeasure_count = max(
+            0, self.resources.remaining_countermeasure_count - 1
+        )
+
+    def _consume_treatment_resources(
+        self, action: CountermeasureAction, public_details: Mapping[str, object] | None
+    ) -> None:
         if action.action_type == ActionType.DECONTAMINATE and math.isfinite(
             self.resources.remaining_decon_media
         ):
@@ -754,10 +869,31 @@ class IsaacWorkflowServices:
         before = self.revision.copy()
         started = self._sim_time()
         self.last_action = action
+        truth_details = None
         try:
-            report = self._physical_execute(action)
+            executed_action = action
+            if self.execution_perturbation is not None:
+                executed_action, truth_details = self.execution_perturbation(action)
+            report = self._physical_execute(executed_action)
+            if truth_details is not None and "plan_audit" in report.public_details:
+                details = dict(report.public_details)
+                plan_audit = dict(details["plan_audit"])
+                plan_audit["target_root_position_m"] = (
+                    None
+                    if action.target_pose_world is None
+                    else action.target_pose_world[:3, 3].tolist()
+                )
+                details["plan_audit"] = plan_audit
+                report = _ExecutionReport(report.success, report.message, details)
         except Exception as exc:
+            self._parked_wipe = None
             report = _ExecutionReport(False, f"{type(exc).__name__}: {exc}", {})
+        completed = self._sim_time()
+        if completed < started:
+            raise RuntimeError("simulation clock moved backwards during physical execution")
+        # Failed physical attempts also spend time and an action slot. Negative
+        # balances remain visible so an overrun cannot be hidden by clamping.
+        self._consume_execution_time(action, completed - started, nominal=False)
         if report.success:
             shield_state = self._update_shield_deployment_metadata(action)
             self._consume(action, report.public_details)
@@ -773,16 +909,17 @@ class IsaacWorkflowServices:
             status = ActionStatus.FAILED
             details = dict(report.public_details)
         details["message"] = report.message
-        completed = self._sim_time()
-        if completed < started:
-            raise RuntimeError("simulation clock moved backwards during physical execution")
+        details["execution_duration_s"] = completed - started
+        details["time_accounting"] = (
+            "measured_simulation_time" if self.charge_actual_execution_time else "nominal_plan_time"
+        )
         return ActionResult(
             action_id=action.action_id,
             status=status,
             started_sim_s=started,
             completed_sim_s=completed,
             public_details=details,
-            truth_details=None,
+            truth_details=truth_details,
             before_revision=before,
             after_revision=self.revision.copy(),
         )
@@ -791,9 +928,10 @@ class IsaacWorkflowServices:
         del action
         self.simulation.synchronize()
         duration = self.simulation.configuration.duration_s
-        records = tuple(self.simulation.measure(duration_s=duration))
+        records = self._measurement_records(duration)
         self._consume_measurement_time(duration)
         self.last_verification = self._public(records)
+        self.latest_observation = self.last_verification
         return self.last_verification
 
     def diagnose(self, predicted: object, observed: object) -> object:
@@ -896,13 +1034,34 @@ class IsaacWorkflowServices:
                     np.maximum(np.diag(self.last_belief.covariance), 0.0)
                 ).tolist(),
             }
-            try:
-                positions = [
-                    self.candidate_generator.probe.world_position(path).tolist()
-                    for path in self.last_belief.basis_ids
-                ]
-            except (AttributeError, TypeError, ValueError):
-                positions = []
+            audit = getattr(self.estimator_callback, "last_audit", None)
+            if not isinstance(audit, dict) or audit.get("source_paths") != estimate["basis_ids"]:
+                audit = {}
+            for key in (
+                "fit_precision", "activity_standard_deviation_bq", "max_abs_fit_correlation",
+                "fit_windows",
+            ):
+                if key in audit:
+                    estimate[key] = audit[key]
+            if "observed_counts" in audit and "predicted_counts" in audit:
+                n = np.asarray(audit["observed_counts"], dtype=float)
+                expected = np.asarray(audit["predicted_counts"], dtype=float)
+                if n.shape == expected.shape and n.size and np.all(expected > 0):
+                    estimate["max_abs_pearson_residual"] = float(
+                        np.max(abs(n - expected) / np.sqrt(expected))
+                    )
+            # The origin of a surface prim can lie far outside its mesh.
+            # Display the public centroid used for the fit, with no access
+            # to the position or per-face activity of a hidden emitter.
+            positions = audit.get("source_positions_world_m")
+            if positions is None:
+                try:
+                    positions = [
+                        self.candidate_generator.probe.world_position(path).tolist()
+                        for path in self.last_belief.basis_ids
+                    ]
+                except (AttributeError, TypeError, ValueError):
+                    positions = []
             if len(positions) == len(self.last_belief.basis_ids):
                 estimate["positions_world_m"] = positions
         return {
@@ -924,8 +1083,15 @@ class IsaacWorkflowServices:
             "resources": {
                 "available": dict(self.resources.available),
                 "consumed": dict(self.resources.consumed),
-                "measurement_time_s": self.resources.remaining_measurement_time_s,
-                "work_time_s": self.resources.remaining_work_time_s,
+                "measurement_time_s": (
+                    None if self.resources.remaining_measurement_time_s == math.inf
+                    else self.resources.remaining_measurement_time_s
+                ),
+                # An uncapped action study has no time balance. Keep JSON finite.
+                "work_time_s": (
+                    None if self.resources.remaining_work_time_s == math.inf
+                    else self.resources.remaining_work_time_s
+                ),
                 "robot_runtime_s": dict(self.resources.remaining_robot_runtime_s),
                 "shield_units": dict(self.resources.remaining_shield_units),
                 "decon_media": self.resources.remaining_decon_media,

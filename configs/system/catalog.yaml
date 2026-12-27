@@ -42,24 +42,34 @@ environments:
     spawn_anchors:
       ground-primary:
         kind: ground_robot
-        translation_m: [0.0, -1.0, 0.0]
-        description: Supported lower-floor pose inside the Building CAD cutaway.
+        translation_m: [-10.5, -1.0, 0.0]
+        description: Lower floor in the open annulus west of the inner wall.
       ground-secondary:
         kind: ground_robot
-        translation_m: [0.0, 1.0, 0.0]
+        translation_m: [-10.5, 1.0, 0.0]
       aerial-primary:
         kind: aerial_robot
-        translation_m: [0.0, 1.0, 1.5]
+        translation_m: [-10.5, 1.0, 1.5]
       decon-surface:
         kind: work_surface
-        translation_m: [2.18, 0.0, 1.15]
-        description: Irregular contamination overlay on the visible CAD cut face.
+        translation_m: [-8.293, 0.0, 1.15]
+        description: Visible deposit just outside the west face of the concrete wall.
+      wipe-receiver:
+        kind: receiver
+        translation_m: [-11.8, 2.2, 0.10]
+        description: Center of the portable steel wipe case on the operating floor.
+      wall-monitor:
+        kind: detector
+        translation_m: [-9.5, -1.8, 1.15]
+      recovery-monitor:
+        kind: detector
+        translation_m: [-11.8, 2.2, 1.10]
       inspection-camera-eye:
         kind: camera
-        translation_m: [5.2, -4.0, 3.2]
+        translation_m: [-12.2, -4.0, 3.2]
       inspection-camera-target:
         kind: camera
-        translation_m: [1.3, 0.0, 1.1]
+        translation_m: [-9.3, 0.0, 1.1]
   jsi-triga:
     display_name: JSI TRIGA 2026 point-cloud environment
     descriptor_uri: ../environments/jsi_triga_2026.yaml

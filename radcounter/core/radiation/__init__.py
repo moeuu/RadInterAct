@@ -1,5 +1,10 @@
 """Radiation transport and forward models."""
 
+from radcounter.core.radiation.adaptive import (
+    CountRateChanges,
+    CountRateState,
+    estimate_count_rate_changes,
+)
 from radcounter.core.radiation.backend import AnalyticSlab, AnalyticTransportBackend
 from radcounter.core.radiation.data import (
     LoadedPhysicsData,
@@ -16,6 +21,7 @@ from radcounter.core.radiation.embree_native import (
 )
 from radcounter.core.radiation.forward import CountRatePrediction, RadiationForwardModel
 from radcounter.core.radiation.materials import MaterialTable, interpolate_attenuation_m_inv
+from radcounter.core.radiation.multiple_scatter import MultipleScatterModel
 from radcounter.core.radiation.particle_transport import (
     MultiParticleTransport,
     ParticleEmissionSample,
@@ -40,12 +46,15 @@ from radcounter.core.radiation.transfer import TransferMatrixCache, TransferMatr
 __all__ = [
     "AnalyticSlab",
     "AnalyticTransportBackend",
+    "CountRateChanges",
     "CountRatePrediction",
+    "CountRateState",
     "EmbreeTransportBackend",
     "LoadedPhysicsData",
     "LoadedBuildupData",
     "MaterialTable",
     "MaterialBuildupSurface",
+    "MultipleScatterModel",
     "MultiParticleTransport",
     "ParticleEmissionSample",
     "ParticleTransportData",
@@ -61,6 +70,7 @@ __all__ = [
     "SourceSampleBatch",
     "TransferMatrixCache",
     "TransferMatrixKey",
+    "estimate_count_rate_changes",
     "load_detector_data",
     "load_buildup_data",
     "load_isotope_data",

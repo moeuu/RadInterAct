@@ -141,10 +141,7 @@ class IsaacRuntimeSession:
                 result = await asyncio.to_thread(self._import_with_project_uv, path)
         from radcounter.isaac.usd.environment import EnvironmentUsdWriter
 
-        return EnvironmentUsdWriter().write(
-            result.scene,
-            result.output_directory / "environment.usda",
-        )
+        return EnvironmentUsdWriter().write_import(result)
 
     @staticmethod
     def _import_with_project_uv(path: Path) -> Any:

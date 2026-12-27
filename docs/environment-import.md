@@ -49,7 +49,15 @@ cache directory:
   collision flags, warnings, and the fully resolved import configuration.
 - `normalized_meshes.npz`: vertices in metres and triangle indices without
   pickle data.
-- `environment.usda`: generated lazily when Isaac Sim loads the result.
+- The generated stage is `environment.usdc` for native USD references
+  and `environment.usda` for portable meshes or a streaming root.
+
+PhysX checks local mesh edge lengths before applying the USD transform.
+For static triangle meshes imported in sub-metre units, the generated layer
+scales points and their extents down by a power of two and applies the inverse
+scale before the existing transforms. The visible, collision and radiation
+geometry still share their faces and world coordinates. The input asset is
+unchanged. Animated points and meshes carrying child transforms are excluded.
 
 Named system profiles can combine an environment descriptor with independently
 selected robot and detector sets. See `docs/system-profiles.md` and use

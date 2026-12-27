@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -66,7 +65,7 @@ def _irregular_floor_source() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     )
 
 
-def _write_activity_map(activity_bq: np.ndarray) -> str:
+def _write_activity_map(activity_bq: np.ndarray) -> None:
     ACTIVITY_PATH.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         ACTIVITY_PATH,
@@ -76,7 +75,6 @@ def _write_activity_map(activity_bq: np.ndarray) -> str:
         last_treated_step=np.full(len(activity_bq), -1, dtype=np.int64),
         verified_contact_dwell_s=np.zeros(len(activity_bq), dtype=np.float64),
     )
-    return hashlib.sha256(ACTIVITY_PATH.read_bytes()).hexdigest()
 
 
 def _write_runtime_config() -> None:
@@ -123,8 +121,6 @@ def _write_runtime_config() -> None:
 
 
 def _write_stage(
-    activity_sha256: str,
-    treatment_model_sha256: str,
     points: np.ndarray,
     triangles: np.ndarray,
     colors: np.ndarray,
@@ -209,7 +205,6 @@ def Xform "World"
         custom string rad:source:type = "surface"
         custom string rad:source:isotopeId = "Cs-137"
         custom string rad:source:activityMapUri = "../contaminated_objects/floor_activity.npz"
-        custom string rad:source:activityMapSha256 = "{activity_sha256}"
         custom string rad:source:samplingMode = "centroid"
         custom int rad:source:samplesPerTriangle = 4
         custom int rad:source:maxSamplesPerTriangle = 16
@@ -218,10 +213,8 @@ def Xform "World"
         custom bool rad:source:enabled = true
         custom bool rad:decon:enabled = true
         custom string rad:decon:activityMapUri = "../contaminated_objects/floor_activity.npz"
-        custom string rad:decon:activityMapSha256 = "{activity_sha256}"
         custom string rad:decon:substrateMaterialId = "concrete"
         custom string rad:decon:treatmentModelUri = "{TREATMENT_MODEL_URI}"
-        custom string rad:decon:treatmentModelSha256 = "{treatment_model_sha256}"
         custom double rad:decon:minToolDwellS = 0.4
         custom bool rad:source:irregularMask = true
         custom int rad:source:candidateCellCount = 1344
@@ -523,12 +516,11 @@ def Xform "World"
 
 def main() -> None:
     points, triangles, activity, colors = _irregular_floor_source()
-    digest = _write_activity_map(activity)
-    treatment_digest = hashlib.sha256(TREATMENT_MODEL_PATH.read_bytes()).hexdigest()
+    _write_activity_map(activity)
     _write_runtime_config()
-    _write_stage(digest, treatment_digest, points, triangles, colors)
+    _write_stage(points, triangles, colors)
     print(
-        json.dumps({"stage": str(STAGE_PATH), "activity_map": str(ACTIVITY_PATH), "sha256": digest})
+        json.dumps({"stage": str(STAGE_PATH), "activity_map": str(ACTIVITY_PATH)})
     )
 
 

@@ -28,6 +28,28 @@ def test_aabb_patch_recomputes_only_intersecting_segments() -> None:
     np.testing.assert_allclose(cache.response[1:], 1.0)
 
 
+def test_aabb_patch_includes_endpoint_contacts_and_rejects_disjoint_slabs() -> None:
+    origins = np.array([
+        [-1, 0.5, 0.5],
+        [0.5, 0.5, 0.5],
+        [-1, 0.5, 0.5],
+        [0, -1, 0],
+        [0, 0, -5e-15],
+        [-1, 0.5, 0.5],
+    ])
+    targets = np.array([
+        [0, 0.5, 0.5],
+        [0.5, 0.5, 0.5],
+        [-0.01, 0.5, 0.5],
+        [0, 2, 0],
+        [0, 0, 5e-15],
+        [0.1, 2, 0.5],
+    ])
+    cache = SelectiveRayResponseCache(origins, targets, np.ones(len(origins)))
+    bounds = AxisAlignedBounds(np.zeros(3), np.ones(3))
+    assert cache.intersecting_ray_indices(bounds).tolist() == [0, 1, 3, 4]
+
+
 def test_activity_projection_uses_cached_transfer_without_recompute() -> None:
     layout, origins, targets = TransferRayLayout.build_segments(
         np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),

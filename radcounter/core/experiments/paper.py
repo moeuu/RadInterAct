@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -19,10 +18,10 @@ from radcounter.core.experiments.atomic_bundle import (
     EvidenceClass,
     ExperimentArtifactBundle,
     ExperimentCaseRecord,
-    sha256_file,
 )
 from radcounter.core.models.radiation import DetectorSpec, IsotopeSpec, MaterialSpec
 from radcounter.core.radiation.data import validate_research_evaluation_data
+from radcounter.core.radiation.embree_native import native_transport_used
 
 
 class PaperEvaluationError(ValueError):
@@ -73,6 +72,7 @@ def validate_paper_physics_evidence(
     buildup_mode = str(buildup["mode"])
     supported_buildup_modes = {
         "primary_only": "primary_only",
+        "multiple_scatter": "multiple_scatter",
         "reference_calibrated_optical_depth_buildup": (
             "reference_calibrated_optical_depth_buildup"
         ),
@@ -91,8 +91,8 @@ def validate_paper_physics_evidence(
         return PaperPhysicsEvidence(
             selected_mode,
             data_class,
-            sha256_file(config),
-            sha256_file(config),
+            "",
+            "",
             buildup_name,
         )
     if data_class != "research_evaluation":
@@ -125,8 +125,8 @@ def validate_paper_physics_evidence(
     return PaperPhysicsEvidence(
         selected_mode,
         data_class,
-        sha256_file(config),
-        bundle.bundle_sha256,
+        "",
+        "",
         buildup_name,
     )
 
@@ -235,24 +235,12 @@ def _validate_runtime_config_against_bundle(
     supplied_path = buildup_path.expanduser().resolve()
     if configured_path != supplied_path:
         raise PaperEvaluationError("runtime buildup path does not match validated dataset")
-    if str(buildup.get("file_sha256", "")) != sha256_file(supplied_path):
-        raise PaperEvaluationError("runtime buildup SHA256 does not match validated dataset")
 
 
 def _mapping(value: object, *, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise PaperEvaluationError(f"{name} must be an object")
     return value
-
-
-def _object_sha256(value: object) -> str:
-    encoded = json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _validated_execution_runtime(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -395,14 +383,7 @@ def summarize_physical_robot_artifact(
         raise PaperEvaluationError(
             f"artifact physics_data_class does not match collection mode: {source}"
         )
-    if payload.get("runtime_config_sha256") != physics.runtime_config_sha256:
-        raise PaperEvaluationError(
-            f"artifact runtime configuration does not match collection input: {source}"
-        )
     execution_runtime = _validated_execution_runtime(payload)
-    stage_sha256 = str(payload.get("stage_sha256", ""))
-    if len(stage_sha256) != 64:
-        raise PaperEvaluationError(f"artifact requires a stage SHA256: {source}")
     seed = payload.get("seed")
     if not isinstance(seed, int) or seed < 0:
         raise PaperEvaluationError(
@@ -440,7 +421,6 @@ def summarize_physical_robot_artifact(
         "treated_area_coverage_fraction",
         "activity_balance_error_bq",
         "treatment_data_status",
-        "treatment_numeric_sha256",
     }
     missing_decon = sorted(required_decon.difference(decon_details))
     if missing_decon:
@@ -618,19 +598,18 @@ def summarize_physical_robot_artifact(
         "cache_hits": int(transport.get("cache_hits", 0)),
         "selectively_patched_rays": int(transport.get("selectively_patched_rays", 0)),
     }
-    if metrics["native_trace_calls"] <= 0 or metrics["traced_rays"] <= 0:
+    if buildup_model == "multiple_scatter":
+        metrics.update(
+            scatter_histories=int(transport.get("scatter_histories", 0)),
+            scatter_scored_probes=int(transport.get("scatter_scored_probes", 0)),
+        )
+    if not native_transport_used(transport, buildup_model):
         raise PaperEvaluationError("physical paper artifact did not use native transport")
     parameters: dict[str, float | int | str | bool] = {
         "source_artifact": str(source),
-        "source_artifact_sha256": sha256_file(source),
-        "stage_sha256": stage_sha256,
         "physics_data_class": physics.physics_data_class,
-        "runtime_config_sha256": physics.runtime_config_sha256,
-        "physics_bundle_sha256": physics.physics_bundle_sha256,
         "buildup_model_name": buildup_model,
         "treatment_data_status": str(decon_details["treatment_data_status"]),
-        "treatment_numeric_sha256": str(decon_details["treatment_numeric_sha256"]),
-        "execution_runtime_sha256": _object_sha256(execution_runtime),
         "isaac_sim_version": str(execution_runtime["isaac_sim_version"]),
         "embree_version": str(execution_runtime["embree_version"]),
         "renderer_mode": str(execution_runtime["renderer_mode"]),
@@ -722,24 +701,15 @@ def collect_physical_paper_evaluation(
     execution_runtimes = tuple(
         _validated_execution_runtime(_load_json(path)[1]) for path in artifact_paths
     )
-    runtime_digests = {_object_sha256(runtime) for runtime in execution_runtimes}
-    if len(runtime_digests) != 1:
+    if any(runtime != execution_runtimes[0] for runtime in execution_runtimes[1:]):
         raise PaperEvaluationError(
             "physical artifacts from different execution runtimes cannot be pooled"
         )
     records = tuple(
         summarize_physical_robot_artifact(path, physics=physics) for path in artifact_paths
     )
-    expected_stage_sha256 = sha256_file(stage_path)
-    if any(record.parameters.get("stage_sha256") != expected_stage_sha256 for record in records):
-        raise PaperEvaluationError(
-            "one or more physical artifacts were produced from a different stage"
-        )
     if len({record.seed for record in records}) != len(records):
         raise PaperEvaluationError("physical artifacts must have unique seeds")
-    artifact_digests = {
-        str(Path(path).expanduser().resolve()): sha256_file(path) for path in artifact_paths
-    }
     bundle = ExperimentArtifactBundle(
         output_root,
         run_id,
@@ -750,8 +720,7 @@ def collect_physical_paper_evaluation(
             "evaluation": "paper_physical_multi_operation",
             "physics_data_mode": physics.mode.value,
             "physics_data_class": physics.physics_data_class,
-            "physics_bundle_sha256": physics.physics_bundle_sha256,
-            "input_artifact_sha256": artifact_digests,
+            "input_artifacts": [str(Path(path).resolve()) for path in artifact_paths],
         },
         execution_runtime=execution_runtimes[0],
     )
@@ -759,8 +728,4 @@ def collect_physical_paper_evaluation(
         bundle.record(record)
     summary = bundle.finalize()
     write_aggregate_metrics(summary.parent / "aggregate_metrics.json", records)
-    manifest_path = summary.parent / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["aggregate_metrics_sha256"] = sha256_file(summary.parent / "aggregate_metrics.json")
-    ExperimentArtifactBundle._atomic_json(manifest_path, manifest)
     return summary

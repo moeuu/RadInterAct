@@ -5,6 +5,13 @@ measurement and robot-executed countermeasures. Rendering, physical interaction,
 radiation paths, source state, and detector observations share one mutable USD
 scene while simulator-only state remains inaccessible to estimators and planners.
 
+See the [multisite experiment](validation/isonees/REPRODUCE.md) for the
+robot task, contact and placement comparisons, and a separate Geant4
+calculation on the resulting source and material states. The
+[native solver](native/src/photon_transport.hpp) and
+[Python interface](radcounter/core/radiation/multiple_scatter.py) implement
+multiple scattering.
+
 The repository has three layers:
 
 - `radcounter.core`: Isaac Sim-independent models, radiation calculations,
@@ -27,6 +34,20 @@ uv run python -m pytest
 ```
 
 Do not install project dependencies with `pip` into the system interpreter.
+
+## Multiple photon scattering
+
+The bundled interactive scene includes energy-changing photon transport.
+The interaction table spans 5–3,000 keV for air, water, concrete, aluminum,
+steel and lead. Each detector also needs its own response over the input
+range. The [response matrix loader](docs/radiation_model.md#measured-response-matrices)
+accepts calibrated pulse spectra and user-selected thresholds.
+Rebuild the native extension with `./scripts/build_native.sh`. Use
+`./scripts/run_app.sh --photon-transport multiple_scatter --scatter-histories 32768`
+for a higher history budget. Use `--photon-transport uncollided` for the same
+finite detector aperture and media with collisions turned off. The original
+point model remains available as `--photon-transport primary_only`.
+Scripted workflows keep their configured mode.
 
 ## External 3D environments
 

@@ -456,7 +456,7 @@ def run() -> dict[str, Any]:
         rendering_dt=1.0 / 60.0,
     )
     articulation = world.scene.add(
-        SingleArticulation(config.countermeasure_root, name="shield_video_ridgeback_franka")
+        SingleArticulation(config.countermeasure_articulation, name="shield_video_ridgeback_franka")
     )
     shield_contact_view = world.scene.add(
         RigidPrim(

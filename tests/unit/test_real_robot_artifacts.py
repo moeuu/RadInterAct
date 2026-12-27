@@ -1,8 +1,10 @@
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import yaml
 
 import radcounter
@@ -14,6 +16,19 @@ if str(EXTENSION) not in sys.path:
 extension_namespace = str(EXTENSION / "radcounter")
 if extension_namespace not in radcounter.__path__:
     radcounter.__path__.append(extension_namespace)
+
+
+def test_loaded_wipe_speed_controls_preserve_the_contact_and_approach_limits():
+    from radcounter.isaac.robot.real_robots import _wipe_steps
+
+    assert _wipe_steps(0.05, 0.20, 0.10) == 30
+    assert _wipe_steps(0.05, 0.09, 0.045) == 67
+    assert _wipe_steps(0.05, 0.32, 0.16) == 24
+    assert _wipe_steps(0.05, 0.035, 0.16) == 161
+    assert _wipe_steps(0.05, 0.2, None) == 75
+    for invalid in (0, -0.1, float("nan")):
+        with pytest.raises(ValueError):
+            _wipe_steps(0.05, 0.20, invalid)
 
 
 def test_real_robot_assets_and_motion_gate_are_declared() -> None:
@@ -32,6 +47,436 @@ def test_real_robot_assets_and_motion_gate_are_declared() -> None:
     assert "ArticulationAction" in source
     assert "ContactDrivenDecontaminator" not in source
     assert "FixedJoint.Define" in source
+
+
+@pytest.mark.parametrize("pause_step", (None, 300))
+def test_ridgeback_waits_for_arrival_and_parks_when_playback_stops(monkeypatch, pause_step) -> None:
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    arrival_step = 720
+    frame = 0
+    parked = []
+
+    def step(_callback, number):
+        nonlocal frame
+        assert number <= arrival_step
+        frame = number
+
+    timeline = SimpleNamespace(is_playing=lambda: pause_step is None or frame < pause_step)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    robot = SimpleNamespace(
+        base_pose=lambda: np.asarray((frame / arrival_step, 0.0, 0.0)),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: (0.05 if frame < arrival_step else 0.0, 0.0, 0.0),
+            get_angular_velocity=lambda: np.zeros(3),
+            get_joint_velocities=lambda: np.zeros(4),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=lambda _velocity: None,
+        _step=step,
+        _emit_progress=lambda **_event: None,
+        stop_base=lambda: parked.append(frame),
+    )
+
+    reached = RidgebackFrankaController.move_base(robot, (1.0, 0.0, 0.0))
+
+    assert reached == (pause_step is None)
+    assert robot.last_base_motion_steps == (pause_step or arrival_step)
+    assert parked == [frame]
+
+
+def test_wheel_commands_that_produce_no_chassis_progress_brake_the_robot(monkeypatch) -> None:
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    timeline = SimpleNamespace(is_playing=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    events = []
+    controller = SimpleNamespace(
+        base_pose=lambda: np.zeros(3),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: np.zeros(3),
+            get_angular_velocity=lambda: np.zeros(3),
+            get_joint_velocities=lambda: np.zeros(4),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=lambda _velocity: None,
+        _step=lambda *_args: None,
+        _emit_progress=lambda **event: events.append(event["phase"]),
+        stop_base=lambda: events.append("parked"),
+    )
+    assert not RidgebackFrankaController.move_base(controller, (1.0, 0.0, 0.0))
+    assert events[-2:] == ["navigation_stalled", "parked"]
+    assert "1.000 m position error" in controller.last_base_failure_reason
+
+
+@pytest.mark.parametrize(
+    ("keep_heading", "goal_xy", "loaded"),
+    ((False, (0.0, 1.25), False), (True, (0.0, 1.25), False), (True, (1.5, 1.25), True)),
+)
+def test_ridgeback_faces_long_route_and_limits_heading_preserving_motion(
+    monkeypatch, keep_heading, goal_xy, loaded
+) -> None:
+    from radcounter.isaac.robot.mecanum import mecanum_joint_velocities
+    from radcounter.isaac.robot.real_robots import (
+        RIDGEBACK_LATERAL_SPEED_M_S,
+        RidgebackFrankaController,
+    )
+
+    timeline = SimpleNamespace(is_playing=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    pose = np.zeros(3)
+    linear = np.zeros(3)
+    angular = np.zeros(3)
+    body_twist = np.zeros(3)
+    moving_commands = []
+
+    def drive(command):
+        body_twist[:] = command
+        if np.linalg.norm(command[:2]) > 0.10:
+            moving_commands.append((pose[2], command.copy()))
+
+    def step(_callback, frame):
+        assert frame < 1600
+        cosine, sine = math.cos(pose[2]), math.sin(pose[2])
+        linear[:2] = np.asarray(((cosine, -sine), (sine, cosine))) @ body_twist[:2]
+        angular[2] = body_twist[2]
+        pose[:2] += linear[:2] / 60
+        pose[2] += angular[2] / 60
+
+    robot = SimpleNamespace(
+        base_pose=lambda: pose.copy(),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: linear,
+            get_angular_velocity=lambda: angular,
+            get_joint_velocities=lambda: mecanum_joint_velocities(body_twist),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=drive,
+        _step=step,
+        _emit_progress=lambda **_event: None,
+        _grasped_object_path="/World/Case" if loaded else None,
+        stop_base=lambda: None,
+    )
+    assert RidgebackFrankaController.move_base(
+        robot, (*goal_xy, 0.0), tolerance=0.05, keep_heading=keep_heading,
+        _loaded_guard=(lambda _pose: None) if loaded else None,
+    )
+    assert np.linalg.norm(pose[:2] - goal_xy) <= 0.05
+    assert abs(pose[2]) <= 0.05
+    assert moving_commands
+    if keep_heading:
+        assert all(abs(yaw) < 0.05 for yaw, _ in moving_commands)
+        peak_lateral = max(abs(twist[1]) for _, twist in moving_commands)
+        assert peak_lateral <= RIDGEBACK_LATERAL_SPEED_M_S + 1e-12
+        for _, twist in moving_commands:
+            # Lateral limits may slow the diagonal command and preserve its direction.
+            assert twist[0] * goal_xy[1] == pytest.approx(twist[1] * goal_xy[0], abs=1e-6)
+    else:
+        assert all(abs(yaw - math.pi / 2) < 0.30 for yaw, _ in moving_commands)
+        assert max(abs(twist[1]) for _, twist in moving_commands) < 1e-6
+
+
+def test_mecanum_wheel_commands_preserve_translation_and_rotation() -> None:
+    from radcounter.isaac.robot.mecanum import (
+        WHEEL_MAX_SPEED_RAD_S,
+        WHEEL_RADIUS_M,
+        WHEELS,
+        mecanum_joint_velocities,
+        mecanum_wheel_odometry,
+        roller_mount,
+    )
+
+    for twist, signs in (
+        ((0.5, 0, 0), (1, 1, 1, 1)),
+        ((0, 0.5, 0), (-1, 1, 1, -1)),
+        ((0, 0, 0.5), (-1, 1, -1, 1)),
+    ):
+        rates = mecanum_joint_velocities(np.asarray(twist))
+        np.testing.assert_array_equal(np.sign(rates), signs)
+        np.testing.assert_allclose(mecanum_wheel_odometry(rates), twist, atol=1.0e-12)
+        # At the bottom contact the free roller can remove the velocity
+        # perpendicular to its axle. Its axial component must already vanish.
+        vx, vy, yaw_rate = twist
+        for wheel, rate in zip(WHEELS, rates, strict=True):
+            _, axle = roller_mount(0, wheel.handedness)
+            contact_velocity = (
+                vx - wheel.y_m * yaw_rate - WHEEL_RADIUS_M * rate,
+                vy + wheel.x_m * yaw_rate,
+                0.0,
+            )
+            assert np.dot(axle, contact_velocity) == pytest.approx(0.0, abs=1e-12)
+    np.testing.assert_allclose(
+        mecanum_joint_velocities(np.asarray((0.5, 0, 0))), 0.5 / WHEEL_RADIUS_M
+    )
+    rates = mecanum_joint_velocities(np.asarray((5.0, 1.0, 0.2)))
+    np.testing.assert_allclose(np.max(np.abs(rates)), WHEEL_MAX_SPEED_RAD_S)
+
+
+def test_mecanum_rollers_clear_each_other_at_any_free_rotation() -> None:
+    from radcounter.isaac.robot.mecanum import (
+        ROLLER_CENTER_M,
+        ROLLER_COUNT,
+        WHEEL_RADIUS_M,
+        roller_mount,
+        roller_vertices,
+    )
+
+    vertices, _, _ = roller_vertices()
+    radial_extent = float(np.max(np.linalg.norm(vertices[:, 1:], axis=1)))
+    np.testing.assert_allclose(ROLLER_CENTER_M + radial_extent, WHEEL_RADIUS_M)
+    for handedness in (-1, 1):
+        center, axis = roller_mount(0, handedness)
+        for index in range(1, ROLLER_COUNT):
+            other_center, other_axis = roller_mount(index, handedness)
+            perpendicular = np.cross(axis, other_axis)
+            axis_distance = abs(np.dot(other_center - center, perpendicular)) / np.linalg.norm(
+                perpendicular
+            )
+            assert axis_distance > 2 * radial_extent
+
+
+def test_articulated_dry_treatment_requires_a_load_sensed_pad() -> None:
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    treatment = SimpleNamespace(treatment_method="dry_contact", pad_contact=None)
+    with pytest.raises(RuntimeError, match="load-sensed pad collider"):
+        RidgebackFrankaController.execute_decontamination(
+            SimpleNamespace(), treatment, ((1.0, 0.0, 0.5),)
+        )
+
+
+def test_pad_load_is_specific_to_the_pad_and_visible_treatment_mesh() -> None:
+    from radcounter.isaac.robot.dry_contact_tool import pad_normal_forces_n
+
+    def pair(first, second, offset):
+        return SimpleNamespace(
+            collider0=first, collider1=second, contact_data_offset=offset, num_contact_data=1
+        )
+
+    contacts = [
+        SimpleNamespace(normal=(-1.0, 0.0, 0.0), impulse=(-0.1, 0.5, 0.0)),
+        SimpleNamespace(normal=(1.0, 0.0, 0.0), impulse=(0.2, 0.0, 0.0)),
+        SimpleNamespace(normal=(1.0, 0.0, 0.0), impulse=(0.8, 0.0, 0.0)),
+    ]
+    pad, visible_mesh, wall, finger = 1, 2, 3, 4
+    headers = [pair(visible_mesh, pad, 0), pair(pad, wall, 1), pair(finger, visible_mesh, 2)]
+    axis = np.asarray((1.0, 0.0, 0.0))
+    measured = pad_normal_forces_n(headers, contacts, pad, visible_mesh, axis, 0.02)
+    np.testing.assert_allclose(measured, (5.0, 15.0))
+    assert pad_normal_forces_n([], [], pad, visible_mesh, axis, 0.02) == (0.0, 0.0)
+
+
+def test_unloaded_pad_recovers_after_relief_without_pressing_on_a_foreign_object() -> None:
+    from radcounter.isaac.robot.dry_contact_tool import pad_depth_offset_m
+
+    # Two relief moves previously left the face about 11 mm clear for
+    # the rest of a six-lane sweep despite accurate arm waypoints.
+    depth = -0.012
+    for _ in range(8):
+        new = pad_depth_offset_m(depth, 0.0, 0.0, 0.0)
+        assert depth <= new <= min(0, depth + 0.002 + 1e-12)
+        depth = new
+    assert depth == 0.0
+    assert pad_depth_offset_m(-0.01, 0.0, 0.0, 0.005) == -0.01
+    assert pad_depth_offset_m(-0.01, 0.0, 10.0, 0.0) == -0.01
+    assert pad_depth_offset_m(0.0, 0.0, 35.0, 0.0) < 0
+    assert pad_depth_offset_m(0.0, 7.0, 7.0, 0.003) > 0
+    assert pad_depth_offset_m(0, 0, 0, 0) == 0
+    assert pad_depth_offset_m(0, 0, 0, 0.003, target_in_reach=True) == 0
+    assert pad_depth_offset_m(0, 0, 0, 0, target_in_reach=True) == 0.0015
+    assert pad_depth_offset_m(0, 1.8, 1.8, 0.001) == 0.0015
+    assert pad_depth_offset_m(0.003, 1.8, 1.8, 0.001) == 0.004
+    assert pad_depth_offset_m(0, 7, 10, 0.003, target_in_reach=True) == 0
+
+
+def test_handling_declares_empty_wipe_receiver_without_changing_inventory():
+    usd = pytest.importorskip("pxr.Usd")
+    geom = pytest.importorskip("pxr.UsdGeom")
+    sdf = pytest.importorskip("pxr.Sdf")
+    from radcounter.isaac.robot.decontamination import ContactDrivenDecontaminator
+
+    stage = usd.Stage.CreateInMemory()
+    wall = geom.Xform.Define(stage, "/World/Wall").GetPrim()
+    wall.CreateAttribute("rad:source:isotopeId", sdf.ValueTypeNames.String).Set("Cs-137")
+    geom.Xform.Define(stage, "/World/Wipes").AddTranslateOp().Set((-4.6, 3.38, 0.1))
+    tool = ContactDrivenDecontaminator.__new__(ContactDrivenDecontaminator)
+    tool.stage = stage
+    tool.config = SimpleNamespace(transfer_mode="transfer_to_waste", waste_source_path="/World/W")
+    tool.surface_path = "/World/Wall"
+    tool._wipe_receiver = "/World/Wipes"
+    tool._waste_disposal = SimpleNamespace(storage_prim_path="/World/Store")
+    tool.prepare_wipe_receiver()
+    waste = stage.GetPrimAtPath("/World/W")
+    assert waste.GetAttribute("rad:source:activityBq").Get() == 0.0
+    assert waste.GetAttribute("rad:source:hiddenFromEstimator").Get() is False
+    np.testing.assert_allclose(waste.GetAttribute("xformOp:translate").Get(), [-4.6, 3.38, 0.1])
+    tool._transfer_to_waste(120)
+    tool.prepare_wipe_receiver()
+    assert waste.GetAttribute("rad:source:activityBq").Get() == 120.0
+
+
+def test_pad_holds_and_moves_source_until_it_enters_receiver():
+    usd = pytest.importorskip("pxr.Usd")
+    geom = pytest.importorskip("pxr.UsdGeom")
+    sdf = pytest.importorskip("pxr.Sdf")
+    from radcounter.isaac.robot.decontamination import (
+        ContactDrivenDecontaminator,
+        DecontaminationConfig,
+    )
+
+    stage = usd.Stage.CreateInMemory()
+    geom.Xform.Define(stage, "/World/Store")
+    geom.Cube.Define(stage, "/World/Zone").AddScaleOp().Set((0.8, 1.2, 0.02))
+    shift = geom.Xform.Define(stage, "/World/Pad").AddTranslateOp()
+    shift.Set((2.0, 0, 0.8))
+    wall = geom.Xform.Define(stage, "/World/Wall").GetPrim()
+    wall.CreateAttribute("rad:source:isotopeId", sdf.ValueTypeNames.String).Set("Cs-137")
+    tool = ContactDrivenDecontaminator.__new__(ContactDrivenDecontaminator)
+    tool.stage = stage
+    tool.config = DecontaminationConfig(transfer_mode="carry_to_waste")
+    tool.surface_path, tool.tool_path = "/World/Wall", "/World/Pad"
+    tool._wipe_receiver = None
+    tool._waste_disposal = SimpleNamespace(
+        storage_prim_path="/World/Store", zone_path="/World/Zone"
+    )
+    tool.prepare_wipe_receiver()
+    pad = stage.GetPrimAtPath(tool.pad_source_path)
+    waste = stage.GetPrimAtPath(tool.config.waste_source_path)
+    tool._credit_pad(80.0)
+    tool._credit_pad(40.0)
+    tool.prepare_wipe_receiver()
+    assert pad.GetAttribute("rad:source:hiddenFromEstimator").Get()
+    with pytest.raises(ValueError, match="outside receiver"):
+        tool.deposit_pad()
+    assert waste.GetAttribute("rad:source:activityBq").Get() == 0
+    assert pad.GetAttribute("rad:source:activityBq").Get() == 120.0
+    shift.Set((0.7, 0.1, 0.8))
+    np.testing.assert_allclose(
+        geom.XformCache().GetLocalToWorldTransform(pad).ExtractTranslation(), (0.7, 0.1, 0.78)
+    )
+    assert tool.deposit_pad() == 120.0
+    assert tool.deposit_pad() == 0.0
+    assert waste.GetAttribute("rad:source:activityBq").Get() == 120.0
+    assert pad.GetAttribute("rad:source:activityBq").Get() == 0.0
+
+
+def test_only_a_front_facing_wall_can_guide_load_recovery():
+    from radcounter.isaac.robot.decontamination import ContactDrivenDecontaminator
+
+    hit = {"hit": True, "collision": "/wall", "normal": [-1, 0, 0]}
+    tool = SimpleNamespace(
+        surface_path="/wall",
+        config=SimpleNamespace(max_normal_angle_deg=25),
+        _tool_samples=lambda: ((), np.zeros(3), np.array([1, 0, 0])),
+        _pad_footprint_hit=lambda center, axis: hit,
+    )
+    assert ContactDrivenDecontaminator.pad_target_in_reach(tool)
+    hit["normal"] = [0, 0, 1]
+    assert not ContactDrivenDecontaminator.pad_target_in_reach(tool)
+    hit.update(normal=[-1, 0, 0], collision="/foreign")
+    assert not ContactDrivenDecontaminator.pad_target_in_reach(tool)
+    hit.clear()
+    assert not ContactDrivenDecontaminator.pad_target_in_reach(tool)
+
+
+@pytest.mark.parametrize("release_ok", [True, False])
+def test_contact_scan_subdivides_strokes_and_relaxes_a_compressed_pad(
+    monkeypatch, release_ok
+) -> None:
+    from radcounter.isaac.robot import real_robots
+    from radcounter.isaac.robot.dry_contact_tool import PAD_JOINT_NAME, PAD_SCAN_SEGMENT_M
+
+    pos = np.zeros(3)
+    scan_targets = []
+    compression = iter((0.020,))
+
+    def move_hand(target, _orientation, *, callback=None, contact_axis_world=None, **_kwargs):
+        pos[:] = target
+        if contact_axis_world is not None:
+            scan_targets.append(pos.copy())
+        if callback is not None:
+            callback(1.0 / 60.0, 1)
+            if contact_axis_world is None and not release_ok:
+                return SimpleNamespace(success=False, position_error_m=0.05)
+        return SimpleNamespace(success=True, position_error_m=0.0)
+
+    contact = SimpleNamespace(
+        accepted_contacts=1,
+        rejected_contacts=0,
+        removed_activity_bq=1.0,
+        treated_triangle_indices=(0,),
+        dwell_qualified_triangle_indices=(0,),
+        dwell_pending_triangle_indices=(),
+        activity_balance_error_bq=0.0,
+        pad_normal_force_n=18.0,
+        pad_total_force_n=18.0,
+        pad_overloaded=False,
+    )
+    surface = SimpleNamespace(
+        pad_contact=True,
+        triangle_indices=(0,),
+        activity_bq=np.array((100.0,)),
+        minimum_tool_dwell_s=0.4,
+        flush=lambda: None,
+    )
+
+    def tick(_dt_s, _step):
+        loaded = pos[0] > 0.965
+        contact.accepted_contacts = int(loaded)
+        contact.removed_activity_bq = float(loaded)
+        contact.pad_normal_force_n = 18.0 if loaded else 0.0
+        contact.pad_total_force_n = contact.pad_normal_force_n
+        surface.activity_bq[0] -= contact.removed_activity_bq
+        return contact
+
+    surface.tick = tick
+    robot = SimpleNamespace(
+        stage=None,
+        config=SimpleNamespace(decon_tool_path="/Pad"),
+        trace=[],
+        dof_names=(PAD_JOINT_NAME,),
+        move_hand=move_hand,
+        hold=lambda _frames, callback: callback(1.0 / 60.0, 1),
+        set_decon_tool_visible=lambda *_args, **_kwargs: None,
+        end_effector_position=lambda: pos,
+        _positions=lambda: np.array((-next(compression, 0.005),)),
+        _transition=lambda _mode: None,
+        _emit_progress=lambda **_event: None,
+    )
+    monkeypatch.setattr(real_robots, "_world_pose", lambda *_args: (pos.copy(), None))
+
+    report = real_robots.RidgebackFrankaController.execute_decontamination(
+        robot,
+        surface,
+        ((1.0, 0.0, 1.0), (1.0, 0.31, 1.0)),
+        approach_offset_m=(-0.08, 0.0, 0.0),
+        author_trace_patches=False,
+    )
+
+    targets = np.asarray(scan_targets)
+    if not release_ok:
+        assert not report.success and report.retreat_succeeded
+        assert "pressure-relief pose" in report.failure_reason
+        assert len(targets) == 1
+        return
+    assert report.success and report.retreat_succeeded
+    assert report.pad_relief_moves == 1
+    assert np.max(np.diff(targets[:, 1])) <= PAD_SCAN_SEGMENT_M
+    assert targets[-1, 1] == 0.31
+    assert targets[1, 0] < targets[0, 0]
+    np.testing.assert_allclose(targets[:, 2], 1.0)
 
 
 def test_high_wall_video_places_independent_h100_rover_and_uses_live_source_activity() -> None:
@@ -78,13 +523,53 @@ def test_fukushima_video_uses_imported_cad_articulated_robots_and_coupled_h100_p
     assert '"rad:visualization:affectsDetectorResponse", Sdf.ValueTypeNames.Bool, False' in source
     assert "source_x - 0.90" in source
     assert "set_work_area_cutaway" in source
+    assert "author_robot_voxel_view" in source
+    assert '"robot_bounding_voxels"' in source
+    assert "set_environment_overview_transparency" in source
+    assert '"environment_voxelized": False' in source
+    assert '"rad:visualization:overviewXRayProjection"' in source
+    assert "overview_camera_eye_m=overview" in source
+    assert "_structure_surface_voxel_centers" not in source
+    assert "UsdGeom.PointInstancer.Define" not in source
+    assert '"rad:visualization:affectsPhysics", Sdf.ValueTypeNames.Bool, False' in source
+    assert '"rad:visualization:affectsTransport", Sdf.ValueTypeNames.Bool, False' in source
+    assert '"rad:visualization:affectsTreatment", Sdf.ValueTypeNames.Bool, False' in source
+    assert "update_robot_voxel_beacons" in source
+    assert 'f"/Optics/{lens_name}Bezel"' in source
+    assert 'root_path + "/CarryHandle/Grip"' in source
+    assert '"rad:detector:nominalDimensionsM"' in source
+    assert 'VIEW_DETECTOR_JA = "H100' in source
     assert 'path = "/World/CADAlignedRobotSupport"' in source
     assert "self.view_mode = VIEW_OVERHEAD_JA" in source
     assert "self.view_mode = VIEW_INTERIOR_JA" in source
-    assert "0.40 <= overview_fraction <= 0.60" in source
+    assert '"completion",' in source
+    assert "02_fukushima_environment_transparent_initial.png" in source
+    assert "04_fukushima_environment_transparent_final.png" in source
+    assert '"initial_and_final_transparent_environment_overviews_recorded"' in source
+    assert '"robot_voxel_boxes_recorded_without_environment_voxelization"' in source
+    assert '"color_preserving_transparent_cad"' in source
+    assert '"original_material_bindings_preserved": True' in source
+    assert '"original_color_inputs_preserved": True' in source
+    assert "CAMERA_TRANSITION_SETTLE_STEPS = 6" in source
+    assert "self.skipped_transition_steps += 1" in source
+    assert "EMBED_LOCATOR_IN_VIDEO = False" in source
+    assert '"locator_inset_not_embedded_in_video"' in source
+    assert "overlay=x=" not in source
+    assert "0.40 <= overhead_fraction <= 0.72" in source
+    assert "MAX_VIDEO_RADIATION_PATHS = 8" in source
+    assert '"opaque_stable_lines_no_animated_photons"' in source
+    assert "set_radiation_visualization_visible(self.stage, visible=False)" in source
+    assert "render_paths=False" in source
+    assert "visuals.photon_points_attr.Set([])" in source
     assert "update_seconds = 0.50" in source
+    assert "Style: Detector,Noto Sans Mono CJK JP,28" in source
+    assert "H100 COUNT RATE" in source
+    assert "DECONTAMINATION_DWELL_SECONDS = 4.0" in source
+    assert "DECONTAMINATION_PASSES = 2" in source
+    assert "for pass_index in range(DECONTAMINATION_PASSES)" in source
+    assert 'director.set_phase("surface verification")' in source
     assert "CAD OVERVIEW  /  WORK AREA: LOWER CUT FACE" in source
-    assert "fixed phase and numeric HUD" in source
+    assert "prominent H100 count-rate HUD" in source
 
 
 def test_physics_reports_are_explicitly_classified_as_robot_execution() -> None:
@@ -137,7 +622,6 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "Cs-137 wall-mounted planar contamination source" in controller
     assert "irregular_deposition_field" in controller
     assert "gaussian_lobes_correlated_roughness_holes_satellite_droplets" in controller
-    assert "surface.CreateFaceVertexCountsAttr([3] * (2 * len(active_cells)))" in controller
     assert "z_rows = np.linspace" in controller
     assert "float(np.max(np.abs(footprint[:, 1])))" in controller
     assert "float(np.max(np.abs(footprint[:, 0])))" in controller
@@ -150,7 +634,7 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "progress_callback" in controller
     assert "OperationProgressCallback" in controller
     assert 'phase="decontaminating"' in controller
-    assert "coverage_fraction=(" in controller
+    assert "coverage_fraction=len(triangles)" in controller
     assert "path_m=planned_path" in controller
     assert "def return_home" in controller
     assert "def navigate_route" in controller
@@ -182,7 +666,10 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "planned sweep" in rules
     assert "same irregular activity-bearing mesh" in rules
     assert "Never show a regular rectangular coverage proxy" in rules
+    assert "residual**2.40" in rules
+    assert "rad:decon:hostDisplayColor" in rules
     assert "np.linspace(-0.085, 0.085, 9)" in source
+    assert '"rad:decon:hostDisplayColor"' in controller
 
     contact_model = (
         root / "source/extensions/radcounter.isaac/radcounter/isaac/robot/decontamination.py"
@@ -191,7 +678,9 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "verified_contact_dwell_s" in contact_model
     assert "eligible_contact_s" in contact_model
     assert "def _update_surface_visuals" in contact_model
-    assert "opacity_attr.Set([0.0 if value < 0.10" in contact_model
+    assert "def residual_activity_visualization" in contact_model
+    assert "np.power(residual, 2.40)" in contact_model
+    assert "np.where(residual < 0.10, 0.0" in contact_model
     assert "count / footprint_count" not in contact_model
     assert "implementation, regression tests" in (root / "AGENTS.md").read_text(encoding="utf-8")
 
@@ -225,6 +714,20 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "create_decontamination_activity_map(activity_path)" in (
         root / "scripts/run_real_robot_validation.py"
     ).read_text(encoding="utf-8")
+
+
+def test_residual_activity_visualization_is_monotonic_and_reveals_partial_cleaning() -> None:
+    from radcounter.isaac.robot import residual_activity_visualization
+
+    residual = np.asarray((1.0, 0.80, 0.50, 0.10, 0.09, 0.0), dtype=np.float64)
+    color_mix, opacity = residual_activity_visualization(residual)
+
+    assert np.all(np.diff(color_mix) <= 0.0)
+    assert np.all(np.diff(opacity) <= 0.0)
+    assert color_mix[1] < residual[1]
+    assert opacity[1] < 0.80
+    assert opacity[3] > 0.0
+    np.testing.assert_array_equal(opacity[4:], (0.0, 0.0))
 
 
 def test_complex_decommissioning_facility_manifest_is_deterministic_and_clear() -> None:
@@ -424,6 +927,105 @@ def test_carried_shield_route_avoids_drum_swept_volume() -> None:
     assert not np.allclose(carrying[0], placement_base)
 
 
+def test_route_bounds_filter_preserves_endpoint_margin_and_ground_height() -> None:
+    from radcounter.isaac.planning.scene_candidates import IsaacSceneFeasibilityProbe
+
+    lower = np.asarray(((0.0, -1.0, 0.32), (20.0, 20.0, 0.0)))
+    upper = np.asarray(((1.0, 1.0, 0.4), (22.0, 22.0, 1.0)))
+    start = np.asarray((0.5, 0.0, 0.0))
+    clear = np.asarray((2.0, 0.0, 0.0))
+    across = np.asarray((-2.0, 0.0, 0.0))
+    inside = np.asarray((0.7, 0.0, 0.0))
+    available = IsaacSceneFeasibilityProbe._segment_available
+
+    assert available(start, clear, lower, upper)
+    assert available(clear, start, lower, upper)
+    assert not available(across, clear, lower, upper)
+    assert not available(start, inside, lower, upper)
+    near_left_face = np.asarray((0.01, 0.0, 0.0))
+    assert available(near_left_face, across, lower, upper)
+    assert available(across, near_left_face, lower, upper)
+    assert not available(near_left_face, clear, lower, upper)
+    assert not available(clear, near_left_face, lower, upper)
+
+    corner_lower = np.asarray(((0.17, 0.17, 0.0),))
+    corner_upper = np.asarray(((0.22, 0.22, 1.0),))
+    assert not available(np.zeros(3), np.asarray((0.48, 0.48, 0.0)), corner_lower, corner_upper)
+
+
+def test_ground_route_detours_around_an_obstacle_below_the_chassis_top() -> None:
+    from radcounter.isaac.planning.scene_candidates import (
+        IsaacSceneFeasibilityProbe,
+        SceneCandidateConfig,
+    )
+
+    probe = IsaacSceneFeasibilityProbe(None, SceneCandidateConfig())
+    probe._collision_bounds = lambda: (  # type: ignore[method-assign]
+        ("/World/LowBarrier", np.asarray((0.0, -0.5, 0.0)), np.asarray((0.25, 0.5, 0.25))),
+    )
+    route = probe.plan_mobile_route(np.asarray((-1.0, 0.0, 0.0)), np.asarray((1.0, 0.0, 0.0)))
+    assert route is not None and len(route) > 1
+    assert max(abs(waypoint[1]) for waypoint in route) > 0.5
+
+
+def test_detours_are_reused_only_for_matching_obstacles_in_one_planning_pass(monkeypatch):
+    from radcounter.isaac.planning.scene_candidates import (
+        IsaacSceneFeasibilityProbe,
+        SceneCandidateConfig,
+    )
+
+    probe = IsaacSceneFeasibilityProbe(None, SceneCandidateConfig())
+    lower = np.array([0.0, -0.20, 0.0])
+    upper = np.array([0.20, 0.50, 1.0])
+    monkeypatch.setattr(probe, "_collision_bounds", lambda: (("/Barrier", lower, upper),))
+    count = 0
+    plan = probe._detour
+
+    def counted(*args):
+        nonlocal count
+        count += 1
+        return plan(*args)
+
+    monkeypatch.setattr(probe, "_detour", counted)
+    start, end = np.array([-1.0, 0, 0]), np.array([1.0, 0, 0])
+    probe.invalidate_collision_cache()
+    first = probe.plan_mobile_route(start, end)
+    assert first[0][1] < 0
+    first[0][1] = 99
+    assert probe.plan_mobile_route(start, end)[0][1] < 0
+    assert count == 1
+    lower[1] = -0.85
+    assert probe.plan_mobile_route(start, end)[0][1] > 0
+    assert count == 2
+    probe.invalidate_collision_cache()
+    assert probe.plan_mobile_route(start, end)[0][1] > 0
+    assert count == 3
+
+
+def test_route_nodes_keep_first_near_corner_and_plane_clearance():
+    from radcounter.isaac.planning.scene_candidates import IsaacSceneFeasibilityProbe
+
+    start = np.array([-1.0, 0, 0])
+    end = np.array([2.0, 0, 0])
+    lower = np.array([[0.0000002, 0, 0], [-0.0000003, 0, 0], [0.5, 0.5, 2.0]])
+    upper = lower + [1, 1, 1]
+    nodes = IsaacSceneFeasibilityProbe._route_nodes(
+        start, end, lower, upper, 0.32, lower[:2, :2], upper[:2, :2]
+    )
+    # Two nearly coincident corners straddle a grid-cell boundary. The
+    # elevated box supplies additional candidates but does not obstruct the plane.
+    expected = [start, end]
+    for lo, hi in zip(lower, upper, strict=True):
+        for x in (lo[0] - 0.04, hi[0] + 0.04):
+            for y in (lo[1] - 0.04, hi[1] + 0.04):
+                p = np.array([x, y, 0.32])
+                if np.any(np.all((p >= lower) & (p <= upper), axis=1)):
+                    continue
+                if all(np.linalg.norm(p[:2] - q[:2]) >= 1e-6 for q in expected):
+                    expected.append(p)
+    np.testing.assert_array_equal(nodes, expected)
+
+
 def test_manipulation_base_endpoint_cannot_overlap_unrelated_prop() -> None:
     from radcounter.isaac.planning.scene_candidates import IsaacSceneFeasibilityProbe
 
@@ -562,3 +1164,259 @@ def test_opposite_side_removal_base_preserves_object_standoff() -> None:
 
     assert np.allclose(base, np.asarray((3.3, -0.5, 0.28)))
     assert np.isclose(np.linalg.norm(base[:2] - grasp[:2]), 0.90)
+
+
+def test_free_corner_visibility_matches_continuous_segment_check():
+    from radcounter.isaac.planning.scene_candidates import IsaacSceneFeasibilityProbe
+
+    cls = IsaacSceneFeasibilityProbe
+    rng = np.random.default_rng(431)
+    lower = rng.uniform(-1.4, 1.4, (23, 2))
+    upper = lower + rng.uniform(0.02, 0.42, (23, 2))
+    lo = np.column_stack((lower, np.zeros(len(lower))))
+    hi = np.column_stack((upper, np.ones(len(lower))))
+    corners = rng.uniform(-2, 2, (95, 2))
+    # Include parallel edges, an exact corner graze and the zero-length case.
+    corners = np.vstack((corners, [-2, lower[0, 1]], [2, lower[0, 1]], [0, -2], [0, 2]))
+    free = ~np.any(
+        np.all((corners[:, None] >= lower) & (corners[:, None] <= upper), axis=2), axis=1
+    )
+    corners = corners[free]
+    for origin in corners[-12:]:
+        check = [
+            cls._segment_available(np.r_[origin, 0.4], np.r_[other, 0.4], lo, hi)
+            for other in corners
+        ]
+        np.testing.assert_array_equal(
+            cls._clear_corner_edges(origin, corners, lower, upper), check
+        )
+
+
+@pytest.mark.parametrize("slipping", [False, True])
+def test_loaded_lateral_arrival_recovers_stiction_but_stops_on_slip(monkeypatch, slipping):
+    from radcounter.isaac.planning.loaded_motion import LEVEL_CARRY
+    from radcounter.isaac.robot.mecanum import mecanum_joint_velocities
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    timeline = SimpleNamespace(is_playing=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    pose = np.zeros(3)
+    speed = np.zeros(3)
+    command = np.zeros(3)
+    trace = []
+    observed = []
+    phases = []
+
+    def drive(twist):
+        command[:] = twist
+        trace.append(twist[1])
+
+    def observe(loaded, position, requested, hubs, measured, yaw, odometry):
+        assert loaded
+        observed.append((requested.copy(), measured.copy(), odometry.copy()))
+        # A recorder cannot steer the simulated platform by mutating a sample.
+        position.fill(777)
+        requested.fill(777)
+
+    def step(_callback, frame):
+        assert frame < 700
+        speed[:] = command if not slipping and abs(command[1]) > 0.112 else 0
+        pose[:] += speed / 60
+
+    robot = SimpleNamespace(
+        base_pose=lambda: pose.copy(),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: speed,
+            get_angular_velocity=lambda: np.zeros(3),
+            get_joint_velocities=lambda: mecanum_joint_velocities(command if slipping else speed),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=drive,
+        _step=step,
+        _emit_progress=lambda **event: phases.append(event["phase"]),
+        trace=["loaded_hold_heading"],
+        _grasped_object_path="/World/LeadShield",
+        wheel_observer=observe,
+        stop_base=lambda: None,
+    )
+    reached = RidgebackFrankaController.move_base(
+        robot, (0, -0.038, 0), tolerance=LEVEL_CARRY.arrival_tolerance,
+        keep_heading=True, _loaded_guard=lambda _pose: None,
+        _loaded_limits=LEVEL_CARRY, _loaded_centerline_start=np.zeros(2),
+    )
+    assert reached != slipping
+    assert phases[0] == "loaded_hold_heading" and "navigating" not in phases
+    np.testing.assert_array_equal([o[0][1] for o in observed], trace)
+    assert len(observed) == robot.last_base_motion_steps
+    assert np.max(np.abs(trace)) <= 0.15
+    if slipping:
+        assert "stalled" in robot.last_base_failure_reason
+        assert np.max(np.abs(trace)) < 0.1
+    else:
+        assert abs(pose[1] + 0.038) <= LEVEL_CARRY.arrival_tolerance
+
+
+@pytest.mark.parametrize("slipping", [False, True])
+def test_docking_turn_breaks_stiction_without_crediting_wheel_slip(monkeypatch, slipping):
+    from radcounter.isaac.robot.mecanum import mecanum_joint_velocities
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    timeline = SimpleNamespace(is_playing=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    pose = np.array([0.0, 0.0, 0.026])
+    motion = np.zeros(3)
+    command = np.zeros(3)
+    turns = []
+
+    def drive(twist):
+        command[:] = twist
+        turns.append(twist[2])
+
+    def step(_callback, frame):
+        assert frame < 3000
+        motion[:] = command if not slipping and abs(command[2]) > 0.095 else 0
+        pose[2] += motion[2] / 60
+
+    robot = SimpleNamespace(
+        base_pose=lambda: pose.copy(),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: np.zeros(3),
+            get_angular_velocity=lambda: motion,
+            get_joint_velocities=lambda: mecanum_joint_velocities(command if slipping else motion),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=drive,
+        _step=step,
+        _emit_progress=lambda **event: None,
+        stop_base=lambda: None,
+    )
+    reached = RidgebackFrankaController.move_base(robot, (0, 0, 0), tolerance=0.025)
+    assert reached != slipping
+    if slipping:
+        assert "stalled" in robot.last_base_failure_reason
+        assert max(np.abs(turns)) < 0.095
+    else:
+        assert abs(pose[2]) < 0.025
+        assert max(np.abs(turns)) > 0.095
+
+
+def test_top_approach_uses_live_ik_without_moving_the_grasp_or_lowering_clearance():
+    from radcounter.isaac.robot.real_robots import handle_approach
+
+    grip = np.array([2.4, -0.5, 0.75])
+    for sign in (-1, 1):
+        base = grip[:2] + [sign * 0.94, 0.0]
+
+        def reachable(point, base=base):
+            return np.linalg.norm(point[:2] - base) < 0.90 or point[2] <= 0.84
+
+        path = handle_approach(grip, base, 0.14, reachable)
+        assert len(path) == 2
+        np.testing.assert_allclose(path[0], [2.4 + sign * 0.14, -0.50, 0.89])
+        np.testing.assert_allclose(path[1], [2.4, -0.50, 0.83])
+        np.testing.assert_array_equal(grip, [2.4, -0.5, 0.75])
+        for solved in (True, False):
+            high, = handle_approach(grip, base, 0.16, lambda _p, ok=solved: ok)
+            np.testing.assert_allclose(high, [2.4, -0.5, 0.91])
+
+
+def test_lula_uses_shared_articulation_limits_and_bounded_arm_moves():
+    from xml.etree import ElementTree
+
+    from radcounter.isaac.robot.arm_kinematics import arm_fraction, arm_steps, constrained_urdf
+
+    xml = """<robot name="fixture">
+        <joint type="revolute" name="j6">
+            <limit lower="-0.0175" upper="3.7525" velocity="2.61" effort="12"/>
+        </joint>
+        <joint type="revolute" name="j4">
+            <limit lower="-3.0718" upper="-0.0698" velocity="2.175" effort="87"/>
+        </joint>
+    </robot>"""
+    physical = [
+        dict(hasLimits=True, lower=-3.0, upper=0.08, maxVelocity=3.0, maxEffort=50.0),
+        dict(hasLimits=True, lower=-0.08, upper=3.0, maxVelocity=2.1, maxEffort=720.0),
+    ]
+    output, efforts = constrained_urdf(xml, physical, {"j4": 0, "j6": 1})
+    np.testing.assert_array_equal(efforts, [50.0, 12.0])
+    root = ElementTree.fromstring(output)
+    limits = {
+        j.get("name"): [float(j.find("limit").get(k)) for k in ("lower", "upper", "velocity")]
+        for j in root.findall("joint")
+    }
+    assert limits == {"j6": [-0.0175, 3.0, 2.1], "j4": [-3.0, -0.0698, 2.175]}
+    physical[1]["upper"] = -1.0
+    with pytest.raises(ValueError, match="incompatible"):
+        constrained_urdf(xml, physical, {"j6": 1})
+    delta = np.array([1.0, -2.0])
+    speed = np.array([2.175, 2.1])
+    for accel, jerk in [(15.0, 7500.0), (0.8, 7500.0), (15.0, 30.0)]:
+        n = arm_steps(delta, speed, accel, jerk, 1 / 60)
+        x = np.linspace(0.0, 1.0, n + 1)
+        samples = arm_fraction(x)[:, None] * delta
+        np.testing.assert_array_equal(samples[-1], delta)
+        for order, limit in enumerate((speed, accel, jerk), 1):
+            assert np.all(abs(np.diff(samples, n=order, axis=0)) * 60**order <= limit)
+
+
+def test_loaded_turn_holds_the_pivot_under_lateral_wheel_drift(monkeypatch):
+    from radcounter.isaac.planning.loaded_motion import TERRAIN_CARRY
+    from radcounter.isaac.robot.mecanum import mecanum_joint_velocities
+    from radcounter.isaac.robot.real_robots import RidgebackFrankaController
+
+    timeline = SimpleNamespace(is_playing=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "omni.timeline", SimpleNamespace(get_timeline_interface=lambda: timeline)
+    )
+    pose = np.zeros(3)
+    cmd = np.zeros(3)
+    linear = np.zeros(3)
+    yaw = np.zeros(3)
+    turn_radii = []
+
+    def step(_callback, frame):
+        assert frame < 1500
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        linear[:2] = np.array([[c, -s], [s, c]]) @ cmd[:2]
+        yaw[2] = cmd[2]
+        if abs(cmd[2]) > 0.15:
+            # A 180° turn without a position loop drifts about 12 cm.
+            linear[1] -= 0.015
+            turn_radii.append(np.linalg.norm(pose[:2]))
+        pose[:2] += linear[:2] / 60
+        pose[2] += yaw[2] / 60
+
+    rover = SimpleNamespace(
+        base_pose=lambda: pose.copy(),
+        robot=SimpleNamespace(
+            handles_initialized=True,
+            get_linear_velocity=lambda: linear,
+            get_angular_velocity=lambda: yaw,
+            get_joint_velocities=lambda: mecanum_joint_velocities(cmd),
+        ),
+        controller=SimpleNamespace(switch_dof_control_mode=lambda *_args: None),
+        _wheel_indices=np.arange(4),
+        _drive_wheels=lambda x: np.copyto(cmd, x),
+        _step=step,
+        _emit_progress=lambda **_: None,
+        _grasped_object_path="/World/Carrier",
+        stop_base=lambda: None,
+    )
+    ok = RidgebackFrankaController.move_base(
+        rover,
+        (-1, 0, math.pi),
+        tolerance=TERRAIN_CARRY.arrival_tolerance,
+        _loaded_limits=TERRAIN_CARRY,
+        _loaded_centerline_start=np.zeros(2),
+        _loaded_guard=lambda p: "off path" if abs(p[1]) > TERRAIN_CARRY.cross_track_m else None,
+    )
+    assert ok and max(turn_radii) < 0.02
+    assert np.linalg.norm(pose[:2] - [-1, 0]) <= TERRAIN_CARRY.arrival_tolerance

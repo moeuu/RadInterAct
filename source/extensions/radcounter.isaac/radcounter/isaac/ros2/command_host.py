@@ -115,13 +115,12 @@ class IsaacRos2CommandHost:
         treatment.removed_activity_bq += result.removed_activity_bq
         treatment.remaining_s -= physics_dt_s
         if treatment.remaining_s <= 0:
-            digest = self.decontaminator.flush()
+            self.decontaminator.flush()
             self.radiation_simulation.refresh_scene_state()
             self._publish(
                 treatment.task_id,
                 True,
                 "decontamination completed",
                 removed_activity_bq=treatment.removed_activity_bq,
-                activity_map_sha256=digest,
             )
             self._active_treatment = None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import platform
 from collections.abc import Mapping, Sequence
@@ -33,15 +32,14 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def asset_sha256(paths: Sequence[str | Path]) -> dict[str, str]:
-    """Hash every declared asset using resolved absolute paths."""
-
-    result: dict[str, str] = {}
+def declared_asset_paths(paths: Sequence[str | Path]) -> list[str]:
+    """Record existing assets without reading them again for a checksum."""
+    result = []
     for value in paths:
         path = Path(value).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"asset does not exist: {path}")
-        result[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        result.append(str(path))
     return result
 
 
@@ -107,7 +105,7 @@ class RunArtifactWriter:
                 "timestamp_utc": instant.isoformat(),
                 "cpu": platform.processor() or platform.machine(),
                 "gpu": None,
-                "asset_sha256": asset_sha256(asset_paths),
+                "assets": declared_asset_paths(asset_paths),
             }
         )
         write_manifest(self.paths.manifest, manifest)

@@ -4,6 +4,7 @@ from .decontamination import (
     ContactDrivenDecontaminator,
     DecontaminationConfig,
     TreatmentTickResult,
+    residual_activity_visualization,
 )
 from .disposal import (
     DisposalConfiguration,
@@ -38,6 +39,8 @@ from .real_robots import (
     ShieldMotionReport,
     add_real_robot_references,
     author_real_robot_task_scene,
+    author_surface_deposit,
+    author_wall_contamination,
     create_decontamination_activity_map,
     enable_real_robot_extensions,
 )
@@ -79,9 +82,12 @@ __all__ = [
     "ShieldMotionReport",
     "SpawnedReferenceRobot",
     "TreatmentTickResult",
+    "residual_activity_visualization",
     "add_real_robot_references",
     "apply_disposal_state",
     "author_real_robot_task_scene",
+    "author_surface_deposit",
+    "author_wall_contamination",
     "create_decontamination_activity_map",
     "enable_real_robot_extensions",
     "disposal_configuration",

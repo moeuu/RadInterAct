@@ -25,8 +25,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
+import yaml
 
-from radcounter.core.experiments import EvidenceClass, sha256_file
+from radcounter.core.experiments import EvidenceClass
+from radcounter.core.models.radiation import DirectionalDetectorSpec
+from radcounter.core.planning.count_feedback import DEFAULT_RATE_TARGET
+from radcounter.core.radiation.embree_native import native_transport_used
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "source/extensions/radcounter.isaac"
@@ -122,6 +126,69 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--decon-duration-s", type=float, default=1.5)
     parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument(
+        "--fixture-seed", type=int,
+        help="hold removal, geometry and placement draws fixed while --seed varies counting noise",
+    )
+    parser.add_argument("--disturbance-config", type=Path)
+    parser.add_argument(
+        "--comparison-policy",
+        choices=("scripted", "open_loop", "count_feedback"),
+        default="scripted",
+    )
+    parser.add_argument("--record-acquisition", action="store_true")
+    parser.add_argument(
+        "--remaining-rate-target", type=float,
+        help="maximum observed work-area rate as a fraction of its initial value (default 0.80)",
+    )
+    parser.add_argument(
+        "--uncapped-work",
+        action="store_true",
+        help="compare three count-policy actions with measured work time as an outcome",
+    )
+    parser.add_argument("--acquisition-period-s", type=float, default=1.0 / 60.0)
+    parser.add_argument("--integration-window-s", type=float, default=1.0)
+    parser.add_argument("--runtime-config", type=Path)
+    parser.add_argument(
+        "--robot-assets-root", type=Path,
+        help="local Isaac asset root containing Isaac/Robots, instead of fetching robot USDs",
+    )
+    parser.add_argument(
+        "--source-isotope",
+        help="use one configured isotope for every source in a count-policy trial",
+    )
+    parser.add_argument(
+        "--lightweight-screen", action="store_true",
+        help="use a 0.4 mm Pb sheet on a steel frame with box-derived mass and inertia",
+    )
+    parser.add_argument(
+        "--portable-cargo", action="store_true",
+        help="use a hollow sample carrier, a portable barrier and a separate wipe receiver",
+    )
+    parser.add_argument(
+        "--fit-loading-bay", action="store_true",
+        help="include the stationary loading bay as a public candidate of unknown strength",
+    )
+    parser.add_argument(
+        "--photon-transport",
+        choices=("primary_only", "uncollided", "multiple_scatter"),
+        help="override the photon model in the radiation runtime configuration",
+    )
+    parser.add_argument(
+        "--direct-fit",
+        action="store_true",
+        help="retain scattering in the detector and fit only the uncollided contribution",
+    )
+    parser.add_argument(
+        "--scatter-histories",
+        type=int,
+        help="minimum paths per emitting object and photon line (default 4096)",
+    )
+    parser.add_argument(
+        "--treatment-model",
+        type=Path,
+        default=ROOT / "configs/decontamination/concrete_surface.synthetic.yaml",
+    )
     parser.add_argument("--system-catalog", type=Path)
     parser.add_argument("--profile")
     parser.add_argument("--environment")
@@ -149,6 +216,34 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default=ROOT / "artifacts/gui-validation/latest.json",
     )
     arguments = parser.parse_args(argv)
+    arguments.bundled_runtime = arguments.runtime_config is None
+    if arguments.source_isotope is not None and (
+        arguments.comparison_policy == "scripted" or not arguments.source_isotope.strip()
+    ):
+        parser.error("--source-isotope needs a nonempty isotope and a count-policy trial")
+    if arguments.uncapped_work and arguments.comparison_policy == "scripted":
+        parser.error("--uncapped-work is for the three-action count comparison")
+    if arguments.remaining_rate_target is None:
+        arguments.remaining_rate_target = DEFAULT_RATE_TARGET
+    elif (
+        arguments.comparison_policy != "count_feedback"
+        or not 0 < arguments.remaining_rate_target < 1
+    ):
+        parser.error("--remaining-rate-target requires count_feedback and a value between 0 and 1")
+    if arguments.bundled_runtime:
+        arguments.runtime_config = ROOT / "configs/scenarios/vertical_slice.runtime.json"
+    if arguments.scatter_histories is not None:
+        if arguments.scatter_histories < 1 or arguments.photon_transport not in (
+            None, "multiple_scatter"
+        ):
+            parser.error("--scatter-histories requires positive paths and multiple_scatter")
+        arguments.photon_transport = "multiple_scatter"
+    if arguments.direct_fit:
+        if arguments.comparison_policy == "scripted" or arguments.photon_transport not in (
+            None, "multiple_scatter"
+        ):
+            parser.error("--direct-fit requires a count trial and multiple_scatter observations")
+        arguments.photon_transport = "multiple_scatter"
     if arguments.interactive and arguments.complex_natural_language_validation:
         parser.error("--interactive and --complex-natural-language-validation are separate modes")
     if arguments.complex_natural_language_validation and arguments.headless:
@@ -159,6 +254,27 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--natural-language-timeout-s must be positive")
     if arguments.seed < 0:
         parser.error("--seed must be nonnegative")
+    if arguments.fixture_seed is not None and (
+        arguments.fixture_seed < 0 or arguments.comparison_policy == "scripted"
+    ):
+        parser.error("--fixture-seed needs a nonnegative value and a count-policy trial")
+    if arguments.fit_loading_bay and (
+        not arguments.portable_cargo or arguments.comparison_policy != "count_feedback"
+    ):
+        parser.error("the fixed loading bay applies only to the stationary portable feedback trial")
+    if any(
+        not math.isfinite(value) or value <= 0
+        for value in (arguments.acquisition_period_s, arguments.integration_window_s)
+    ):
+        parser.error("acquisition period and integration window must be finite and positive")
+    if arguments.record_acquisition and (
+        arguments.interactive or arguments.complex_natural_language_validation
+    ):
+        parser.error("--record-acquisition requires a bounded physical validation run")
+    if arguments.comparison_policy != "scripted" and (
+        not arguments.record_acquisition or arguments.decontamination_smoke_test
+    ):
+        parser.error("policy comparisons require bounded, time-resolved physical acquisition")
     if not math.isfinite(arguments.max_fps) or arguments.max_fps < 0.0:
         parser.error("--max-fps must be a finite non-negative number")
     recording_delays = (
@@ -212,6 +328,22 @@ def _selected_system(args: argparse.Namespace):
     )
 
 
+def _selected_photon_transport(args: argparse.Namespace, selection: Any) -> str | None:
+    if args.photon_transport is not None:
+        return str(args.photon_transport)
+    # Keep replay scripts, user runtime files and streamed configurations
+    # on their explicit physics. Built-in, resident interactive scenes can
+    # include off-axis radiation without missing unloaded geometry.
+    if (
+        args.interactive
+        and args.bundled_runtime
+        and not args.decontamination_smoke_test
+        and selection.interactive_scatter_default
+    ):
+        return "multiple_scatter"
+    return None
+
+
 def _jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -236,6 +368,11 @@ def _required_package_version(distribution: str) -> str:
     try:
         return version(distribution)
     except PackageNotFoundError as error:
+        if distribution == "isaacsim" and os.environ.get("ISAAC_PATH"):
+            # The official standalone build ships VERSION instead of dist-info.
+            release = Path(os.environ["ISAAC_PATH"]) / "VERSION"
+            if release.is_file() and (value := release.read_text(encoding="utf-8").strip()):
+                return value
         raise RuntimeError(
             f"physical validation cannot identify required distribution {distribution!r}"
         ) from error
@@ -313,8 +450,20 @@ def _physical_execution_runtime() -> dict[str, Any]:
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(_jsonable(payload), indent=2, sort_keys=True) + "\n")
-    temporary.replace(path)
+    # Per-tick rates and telemetry are already JSON primitives. Avoid an
+    # extra recursive copy, millions of indentations and key sorts.
+    dense = any(
+        key in payload for key in ("time_resolved_acquisition", "acquisition", "tracking_frames")
+    )
+    try:
+        encoded = (
+            json.dumps(payload, default=_jsonable, separators=(",", ":"))
+            if dense else json.dumps(_jsonable(payload), indent=2, sort_keys=True)
+        )
+        temporary.write_text(encoded + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _complete(coroutine: Any) -> Any:
@@ -355,11 +504,28 @@ class _GuiStepper:
         self.app = app
         self.world = world
         self.frame_delay_s = max(0.0, frame_delay_s)
+        self.before_step: Callable[[], None] | None = None
+        self.physics_only = False
+        self.render_every_physics_steps: int | None = None
+        self._steps_since_render = 0
 
     def step(self, *, render: bool = False) -> None:
+        # The preceding controller callback has already committed contact state.
+        # Observe it before advancing the next physical tick, independently of rendering.
+        if self.before_step is not None:
+            self.before_step()
         if self.world is None:
             self.app.update()
+        elif self.physics_only:
+            # An offline counter needs synchronized poses and contacts on
+            # every step, but no Hydra frame or dashboard refresh.
+            self.world.step(render=False, update_fabric=True)
         else:
+            if self.render_every_physics_steps is not None:
+                self._steps_since_render += 1
+                render = self._steps_since_render >= self.render_every_physics_steps
+                if render:
+                    self._steps_since_render = 0
             self.world.step(render=render)
         if self.frame_delay_s:
             time.sleep(self.frame_delay_s)
@@ -601,6 +767,61 @@ def _configure_camera(stage: Any) -> None:
         print(f"camera configuration warning: {type(error).__name__}: {error}", flush=True)
 
 
+def _observation_fit(services, belief, *, response=False):
+    """Public measurements and response only, separated from evaluation fields."""
+    audit = services.estimator_callback.last_audit
+    if audit is None or tuple(audit["source_paths"]) != tuple(belief.basis_ids):
+        raise RuntimeError("missing fit of the current observation")
+    result = {
+        "detectors": list(audit["detector_paths"]),
+        "counts": list(audit["observed_counts"]),
+        "expected": list(audit["predicted_counts"]),
+        "sources": list(belief.basis_ids),
+        "activity_bq": belief.source_strength_bq.tolist(),
+        "response_integration": audit["response_integration"],
+        "response_samples": audit["response_samples"],
+        "fit_windows": audit.get("fit_windows", 1),
+        "window_s": audit.get("window_s"),
+    }
+    if response:
+        for name in ("source_rate_cps_per_bq", "background_rate_cps", "dead_time_s", "duration_s"):
+            result[name] = audit[name]
+        if "sample_duration_s" in audit:
+            result["sample_duration_s"] = audit["sample_duration_s"]
+            result["sample_rate_cps_per_bq"] = audit["sample_rate_cps_per_bq"]
+        current = services.workflow_view()["estimate"]
+        result["positions_world_m"] = current["positions_world_m"]
+        result["sd_bq"] = current["activity_standard_deviation_bq"]
+        result["precision"] = current.get("fit_precision")
+        result["max_abs_fit_correlation"] = current.get("max_abs_fit_correlation")
+    return result
+
+
+def _light_imported_work_area(stage: Any, selection: Any) -> None:
+    """Light the lower CAD floor in the viewer without changing the asset."""
+    if selection.environment_id != "fukushima-daiichi":
+        return
+    from pxr import Gf, Usd, UsdGeom, UsdLux
+
+    # The solid upper decks occlude environment lighting. Use open points
+    # above the two staging anchors, facing the actual decontamination area.
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        for name, anchor, offset, power, color in (
+            ("Key", "ground-primary", (0, -0.3, 3.0), 1850, (1.0, 0.94, 0.87)),
+            ("Fill", "ground-secondary", (0, 0.4, 3.0), 1150, (0.80, 0.90, 1.0)),
+            ("Side", "ground-primary", (-1.6, -1.4, 2.3), 900, (0.92, 0.97, 1.0)),
+        ):
+            position = Gf.Vec3d(*selection.spawn_anchor(anchor).translation_m) + Gf.Vec3d(*offset)
+            lamp = UsdLux.SphereLight.Define(stage, "/World/RadInterActWorkLights/" + name)
+            lamp.CreateIntensityAttr(float(power))
+            lamp.CreateRadiusAttr(0.30)
+            lamp.CreateExposureAttr(6.0)
+            lamp.CreateColorAttr(Gf.Vec3f(*color))
+            xf = UsdGeom.Xformable(lamp)
+            ops = xf.GetOrderedXformOps()
+            (ops[0] if ops else xf.AddTranslateOp()).Set(position)
+
+
 def _configure_decon_room_camera(
     stage: Any,
     *,
@@ -657,6 +878,70 @@ def _activity_total(path: Path) -> float:
         return float(np.sum(payload["activity_bq"]))
 
 
+def _treatment_inventory(simulation: Any, decontaminator: Any) -> dict[str, float]:
+    """Read evaluator-only surface and waste activity from the current scene."""
+    simulation.synchronize()
+    tracked_paths = (decontaminator.surface_path, decontaminator.config.waste_source_path)
+    activity = {
+        source.prim_path: float(np.sum(source.activity_bq))
+        for source in simulation.sources
+        if source.prim_path in tracked_paths
+    }
+    return {
+        "surface_activity_bq": activity[tracked_paths[0]],
+        "waste_activity_bq": activity.get(tracked_paths[1], 0.0),
+    }
+
+
+def fixed_probe_positions(simulation) -> np.ndarray:
+    """Evaluator poses stay fixed even when the measurement robot moves."""
+    stations = [location.position_m for location in simulation.detectors]
+    region = (
+        [(x, y, 0.8) for x in (-3.0, 0.0, 3.0) for y in (-2.0, 2.0)]
+        + [(x, y, 0.8) for x in (10.0, 11.0) for y in (1.2, 1.8, 2.4)]
+    )
+    return np.vstack((stations, region))
+
+
+def fixed_probe_payload(simulation, config, response) -> dict[str, object]:
+    """Record the poses of thin walls at the exact time of evaluation."""
+    snapshot = response.as_dict()
+    if config.portable_cargo:
+        from pxr import UsdGeom
+
+        cache = UsdGeom.XformCache()
+        snapshot["payload_poses"] = {
+            path: np.asarray(
+                cache.GetLocalToWorldTransform(simulation.stage.GetPrimAtPath(path)),
+                dtype=np.float64,
+            ).T.tolist()
+            for path in (
+                config.shield_path,
+                "/World/HiddenContaminatedDrum",
+                "/World/MovableObstacle",
+                "/World/DisposalStorage/WipeReceiver",
+            )
+        }
+    return snapshot
+
+
+def mobile_screen_properties(stage, config) -> dict[str, object]:
+    """Report the actual declared rigid-body properties of the main panel."""
+    from pxr import UsdPhysics
+
+    prim = stage.GetPrimAtPath(config.shield_path)
+    mass = UsdPhysics.MassAPI(prim)
+    result = {
+        "type": "framed_sheet" if config.lightweight_screen else "benchmark_plate",
+        "lead_thickness_m": prim.GetAttribute("rad:shield:thicknessM").Get(),
+        "mass_kg": mass.GetMassAttr().Get(),
+        "center_of_mass_m": list(mass.GetCenterOfMassAttr().Get()),
+    }
+    if config.lightweight_screen:
+        result["principal_moments_kg_m2"] = list(mass.GetDiagonalInertiaAttr().Get())
+    return result
+
+
 def _measurement_rows(items: Iterable[Any]) -> list[dict[str, Any]]:
     return [_jsonable(item) for item in items]
 
@@ -682,6 +967,42 @@ def _attribute_value(prim: Any, name: str, default: Any = None) -> Any:
         return default
     value = attribute.Get()
     return default if value is None else value
+
+
+def _set_trial_isotope(stage: Any, config: Any, isotope: str) -> dict[str, object]:
+    """Set a common emission spectrum in the session, leaving asset files unchanged."""
+    from pxr import Usd
+
+    lines = config.isotopes.get(isotope)
+    if (
+        not lines
+        or any(
+            not math.isfinite(line.energy_keV)
+            or line.energy_keV <= 0
+            or not math.isfinite(line.yield_per_decay)
+            or line.yield_per_decay < 0
+            for line in lines
+        )
+        or not any(line.yield_per_decay > 0 for line in lines)
+    ):
+        raise ValueError(f"unconfigured or invalid emission spectrum: {isotope}")
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        for prim in stage.Traverse():
+            previous = _attribute_value(prim, "rad:source:isotopeId")
+            if not previous:
+                continue
+            if not prim.GetAttribute("rad:source:isotopeId").Set(isotope):
+                raise RuntimeError(f"could not change spectrum for {prim.GetPath()}")
+            label = prim.GetDisplayName()
+            if previous in label:
+                prim.SetDisplayName(label.replace(previous, isotope))
+    return {
+        "isotope_id": isotope,
+        "lines": [
+            {"energy_keV": line.energy_keV, "yield_per_decay": line.yield_per_decay}
+            for line in lines
+        ],
+    }
 
 
 def _usd_string_array(value: Any) -> list[str]:
@@ -759,6 +1080,8 @@ def _environment_audit(
     if surface and surface.IsValid() and surface.IsA(UsdGeom.Mesh):
         face_count = len(UsdGeom.Mesh(surface).GetFaceVertexCountsAttr().Get() or [])
     map_path = Path(source_map_uri).expanduser() if source_map_uri else activity_path
+    if not map_path.is_absolute() and stage.GetRootLayer().realPath:
+        map_path = Path(stage.GetRootLayer().realPath).parent / map_path
     map_triangle_count = 0
     map_activity_count = 0
     map_activity_bq = 0.0
@@ -1766,10 +2089,16 @@ def _run_configurable_system(
     stage = context.get_stage()
     panel.update("Composing selected robots and detectors", 1, 3, selection.as_dict())
     composed = compose_selected_system(stage, selection, stage_path=stage_path)
+    if not args.headless:
+        _light_imported_work_area(stage, selection)
     for _ in range(30):
         app.update()
     runtime_configuration = replace(
-        RuntimeConfiguration.from_json(composed.runtime_config_path),
+        RuntimeConfiguration.from_json(
+            composed.runtime_config_path,
+            photon_transport=_selected_photon_transport(args, selection),
+            scatter_histories=args.scatter_histories,
+        ),
         seed=args.seed,
     )
     simulation = IsaacRadiationSimulation(stage, runtime_configuration)
@@ -1793,6 +2122,8 @@ def _run_configurable_system(
         "stage": str(composed.stage_path),
         "environment_manifest": str(environment_manifest),
         "runtime_config": str(composed.runtime_config_path),
+        "photon_transport": simulation.configuration.buildup_model.model_name,
+        "photon_buildup": simulation.configuration.photon_settings,
         "robot_paths": composed.robot_paths,
         "detector_paths": composed.detector_paths,
         "disabled_detector_paths": list(composed.disabled_detector_paths),
@@ -1813,7 +2144,10 @@ def _run_validation(
     args: argparse.Namespace,
     panel: _ValidationPanel,
     dashboard: Any,
+    evidence: dict[str, Any] | None = None,
 ) -> dict:
+    if evidence is None:
+        evidence = {}
     selection = _selected_system(args)
     if args.decontamination_smoke_test and selection.robot_set.kind != "decommissioning":
         raise RuntimeError(
@@ -1822,6 +2156,8 @@ def _run_validation(
             "task robot into the operator roster"
         )
     if selection.configurable and not args.decontamination_smoke_test:
+        if args.source_isotope:
+            raise ValueError("--source-isotope requires a vertical-slice count-policy trial")
         return _run_configurable_system(app, args, panel, dashboard, selection)
 
     import omni.usd
@@ -1850,6 +2186,7 @@ def _run_validation(
     )
 
     from radcounter.core.actions import ResourceState
+    from radcounter.core.experiments.effectiveness import compare_fixed_responses
     from radcounter.core.models import BeliefState, RevisionState
     from radcounter.core.models.actions import ActionStatus, ActionType
     from radcounter.core.planning import DeterministicFeasibilityChecker
@@ -1873,6 +2210,8 @@ def _run_validation(
         app.update()
     stage = context.get_stage()
     if args.decontamination_smoke_test:
+        if not args.headless:
+            _light_imported_work_area(stage, selection)
         decon_anchor = selection.spawn_anchor("decon-surface")
         ground_primary = selection.spawn_anchor("ground-primary")
         ground_secondary = selection.spawn_anchor("ground-secondary")
@@ -1883,6 +2222,8 @@ def _run_validation(
             decon_workbench_center_m=decon_anchor.translation_m,
             shield_initial_position_m=(0.0, 3.0, ground_primary.translation_m[2]),
             include_validation_facility=False,
+            countermeasure_spawn_m=ground_primary.translation_m,
+            measurement_spawn_m=ground_secondary.translation_m,
         )
     else:
         decon_anchor = None
@@ -1895,7 +2236,13 @@ def _run_validation(
             decon_workbench_center_m=(14.39, 0.80, 1.15),
             shield_initial_position_m=(4.80, 2.80, 0.0),
         )
-    asset_manifest = add_real_robot_references(stage, config=robot_config)
+    robot_config = replace(
+        robot_config, lightweight_screen=args.lightweight_screen, portable_cargo=args.portable_cargo
+    )
+    root = args.robot_assets_root
+    asset_manifest = add_real_robot_references(
+        stage, config=robot_config, assets_root=str(root.resolve()) if root else None
+    )
     panel.update("Loading articulated robot assets", 0, 8, asset_manifest)
     for _ in range(120):
         app.update()
@@ -1907,7 +2254,7 @@ def _run_validation(
     author_real_robot_task_scene(
         stage,
         activity_path,
-        ROOT / "configs/decontamination/concrete_surface.synthetic.yaml",
+        args.treatment_model,
         config=robot_config,
     )
     if args.decontamination_smoke_test:
@@ -1917,6 +2264,10 @@ def _run_validation(
         shield = stage.GetPrimAtPath(robot_config.shield_path)
         if shield.IsValid():
             stage.RemovePrim(robot_config.shield_path)
+        if not stage.GetPrimAtPath("/World/DisposalZone"):
+            from radcounter.isaac.robot.real_robots import author_wipe_station
+
+            author_wipe_station(stage, selection)
     if args.decontamination_smoke_test:
         assert camera_eye is not None and camera_target is not None
         _configure_decon_room_camera(
@@ -1936,7 +2287,7 @@ def _run_validation(
     )
     franka_articulation = world.scene.add(
         SingleArticulation(
-            robot_config.countermeasure_root,
+            robot_config.countermeasure_articulation,
             name="radcounter_gui_ridgeback_franka",
         )
     )
@@ -1962,6 +2313,9 @@ def _run_validation(
             f"vertical drop={spawn_vertical_drop_m:.3f} m"
         )
     stepper = _GuiStepper(app, args.frame_delay_s, world)
+    stepper.physics_only = args.headless and (
+        args.comparison_policy != "scripted" or args.decontamination_smoke_test
+    )
     countermeasure_controller = RidgebackFrankaController(
         stage,
         stepper,
@@ -1999,17 +2353,121 @@ def _run_validation(
         # Keep later operator-triggered physics motion observable instead of
         # advancing hundreds of rendered steps as fast as the GPU allows.
         stepper.frame_delay_s = max(stepper.frame_delay_s, 1.0 / 120.0)
-    runtime_config_path = ROOT / "configs/scenarios/vertical_slice.runtime.json"
-    simulation = IsaacRadiationSimulation(
-        stage,
-        replace(RuntimeConfiguration.from_json(runtime_config_path), seed=args.seed),
+        stepper.render_every_physics_steps = 2
+    disturbance_config = (
+        {}
+        if args.disturbance_config is None
+        else yaml.safe_load(args.disturbance_config.read_text())
     )
+    if set(disturbance_config).difference(
+        {
+            "scenario_id",
+            "data_status",
+            "shield_execution_offset",
+            "hidden_point_source",
+        }
+    ):
+        raise ValueError("unknown private disturbance configuration field")
+    if "hidden_point_source" in disturbance_config:
+        from pxr import Gf, Sdf, UsdGeom
+
+        source = disturbance_config["hidden_point_source"]
+        if args.source_isotope:
+            source["isotope_id"] = args.source_isotope
+        position = np.asarray(source["position_world_m"], dtype=np.float64)
+        activity = float(source["activity_bq"])
+        if (
+            position.shape != (3,)
+            or not np.all(np.isfinite(position))
+            or not math.isfinite(activity)
+            or activity <= 0
+        ):
+            raise ValueError("invalid private hidden-source parameters")
+        hidden = UsdGeom.Xform.Define(stage, "/World/ExperimentalHiddenSource")
+        hidden.AddTranslateOp().Set(Gf.Vec3d(*map(float, position)))
+        prim = hidden.GetPrim()
+        for name, value, value_type in (
+            ("rad:role", "source", Sdf.ValueTypeNames.String),
+            ("rad:source:type", "point", Sdf.ValueTypeNames.String),
+            ("rad:source:isotopeId", str(source["isotope_id"]), Sdf.ValueTypeNames.String),
+            ("rad:source:activityBq", activity, Sdf.ValueTypeNames.Double),
+            ("rad:source:hiddenFromEstimator", True, Sdf.ValueTypeNames.Bool),
+            ("rad:source:enabled", True, Sdf.ValueTypeNames.Bool),
+        ):
+            prim.CreateAttribute(name, value_type, custom=True).Set(value)
+    physical_seed = args.seed if args.fixture_seed is None else args.fixture_seed
+    execution_perturbation = None
+    if "shield_execution_offset" in disturbance_config:
+        from radcounter.core.experiments.disturbances import ShieldExecutionOffset
+
+        values = disturbance_config["shield_execution_offset"]
+        offset = ShieldExecutionOffset(
+            tuple(values["mean_m"]),
+            tuple(values["standard_deviation_m"]),
+            physical_seed,
+        )
+        shield_attempt = 0
+
+        def execution_perturbation(action: Any) -> tuple[Any, Any]:
+            nonlocal shield_attempt
+            perturbed, truth = offset.realize(action, operation_index=shield_attempt)
+            if truth is not None:
+                shield_attempt += 1
+            return perturbed, truth
+
+    runtime_config_path = args.runtime_config.resolve()
+    trial_config = replace(
+        RuntimeConfiguration.from_json(
+            runtime_config_path,
+            photon_transport=_selected_photon_transport(args, selection),
+            scatter_histories=args.scatter_histories,
+        ),
+        seed=physical_seed,
+        direct_fit=args.direct_fit,
+        **({"duration_s": 20.0} if args.comparison_policy != "scripted" else {}),
+    )
+    if args.source_isotope:
+        evidence["source_spectrum"] = _set_trial_isotope(stage, trial_config, args.source_isotope)
+    counter = trial_config.detectors.get("gamma-counter")
+    if counter is not None and (
+        args.source_isotope
+        or counter.energy_bin_edges_keV[0] > 0
+        or isinstance(counter, DirectionalDetectorSpec)
+    ):
+        evidence["trial_counter"] = {
+            "energy_bin_edges_keV": counter.energy_bin_edges_keV.tolist(),
+            "response_energy_keV": counter.response_energy_keV.tolist(),
+            "effective_area_m2_per_bin": counter.effective_area_m2_per_bin.tolist(),
+            "background_cps_per_bin": counter.background_cps_per_bin.tolist(),
+            "dead_time_s": counter.dead_time_s,
+        }
+        if isinstance(counter, DirectionalDetectorSpec):
+            # The complete matrix is in the runtime profile. Record the
+            # mounting direction and the actual axes separately from truth.
+            profile = json.loads(runtime_config_path.read_text())["detectors"]["gamma-counter"]
+            evidence["trial_counter"].update(
+                front_local=counter.front_local.tolist(),
+                response_npz=profile["response_npz"],
+                cosine_count=len(counter.angular_area_m2_per_bin),
+            )
+    simulation = IsaacRadiationSimulation(stage, trial_config)
+    if args.fixture_seed is not None:
+        # Spatial quadrature uses configuration.seed. The independent
+        # generator here is reserved for simulated detector observations.
+        simulation.rng = np.random.default_rng(args.seed)
+        evidence["fixture_seed"] = physical_seed
     dashboard.simulation = simulation
     candidate_config = SceneCandidateConfig(
+        dry_wipes_to_storage=True,
+        task_detector_path=(
+            "/World/DetectorStations/WallMonitor" if args.decontamination_smoke_test
+            else "/World/DetectorStations/Protected"
+        ),
         countermeasure_pose_path=robot_config.panda_base_path,
+        countermeasure_base_pose_path=robot_config.countermeasure_articulation,
         measurement_pose_path=robot_config.measurement_articulation,
         end_effector_offset_m=(0.72, 0.0, 0.0),
-        decon_end_effector_offset_m=(0.90, 0.0, 0.0),
+        decon_end_effector_offset_m=(0.75, 0.0, 0.0),
         manipulator_workspace_m=0.95,
         mobile_clearance_m=0.55,
         ignored_collision_paths=(
@@ -2041,6 +2499,24 @@ def _run_validation(
         remaining_wastewater_capacity_l=40.0,
         remaining_countermeasure_count=12,
     )
+    if args.interactive:
+        resources.remaining_measurement_time_s = math.inf
+    if args.decontamination_smoke_test or args.interactive:
+        resources.remaining_work_time_s = math.inf
+        resources.remaining_robot_runtime_s = {}
+    if args.comparison_policy != "scripted":
+        resources.remaining_countermeasure_count = 3
+        resources.remaining_measurement_time_s = 80.0
+        # The archived study has a fixed 300 s simulated resource envelope.
+        # For a time-as-outcome study, retain the measurement and action counts.
+        resources.remaining_work_time_s = math.inf if args.uncapped_work else 300.0
+        resources.remaining_robot_runtime_s = (
+            {} if args.uncapped_work else {
+                "/World/MeasurementRobot": 300.0,
+                "/World/CountermeasureRobot": 300.0,
+            }
+        )
+        resources.remaining_decon_media = 3 * args.decon_duration_s
     decontaminator = ContactDrivenDecontaminator(
         stage,
         robot_config.decon_tool_path,
@@ -2055,10 +2531,57 @@ def _run_validation(
             max_contact_distance_m=0.045,
             max_surface_speed_m_s=0.35,
             transfer_mode="transfer_to_waste",
+            random_seed=physical_seed,
         ),
     )
 
+    if args.fit_loading_bay:
+        # The loading position is a declared survey prior. Do not query the
+        # current pose, source presence or contents of any simulated object.
+        simulation.add_point_hypothesis(
+            "LoadingBay", (2.40, 0.0, 0.50), args.source_isotope or "Cs-137"
+        )
+    elif args.portable_cargo and args.comparison_policy == "scripted":
+        # The handling demonstration tracks the visible sample case after
+        # relocation. Never condition this prior on the contents or activity.
+        case = "/World/HiddenContaminatedDrum"
+        simulation.add_carrier_hypothesis("SampleCase", case + "/EndA", case + "/EndB", "Cs-137")
     public_estimator = IsaacPublicPoissonEstimator(simulation)
+
+    def public_fit(belief):
+        return _observation_fit(
+            services, belief, response=(
+                args.comparison_policy == "count_feedback" or args.direct_fit
+                or args.decontamination_smoke_test
+                or isinstance(counter, DirectionalDetectorSpec)
+            )
+        )
+
+    def integrate(duration):
+        start = float(world.current_time)
+        last_update = -1.0
+
+        def advance():
+            nonlocal last_update
+            if not args.headless:
+                elapsed = float(world.current_time) - start
+                if elapsed - last_update >= 0.1:
+                    dashboard.show_integration(elapsed, duration)
+                    last_update = elapsed
+            stepper.step(render=False)
+
+        try:
+            return simulation.measure(
+                duration_s=duration,
+                advance_physics=advance,
+                simulation_time_s=lambda: float(world.current_time),
+                sample_period_s=args.acquisition_period_s,
+                commit_callbacks=(decontaminator.flush,),
+                capture_public_response=True,
+            )
+        finally:
+            if not args.headless:
+                dashboard.show_integration(None, duration)
 
     services = IsaacWorkflowServices(
         simulation,
@@ -2070,14 +2593,21 @@ def _run_validation(
         resources=resources,
         reestimate_after_verification=True,
         simulation_time_s=lambda: float(world.current_time),
-        artifact_path=ROOT / "artifacts/ui/latest_workflow.json",
+        artifact_path=(
+            ROOT / "artifacts/ui/latest_workflow.json"
+            if args.interactive
+            else artifact_root / "workflow.json"
+        ),
+        charge_actual_execution_time=not args.interactive,
+        measurement_runner=integrate,
+        execution_perturbation=execution_perturbation,
     )
     checker = DeterministicFeasibilityChecker()
     _complete(services.initialize())
     initial_resource_state = _jsonable(services.workflow_view()["resources"])
     dashboard.configure_system_paths(
         stage_path=stage_path,
-        config_path=ROOT / "configs/scenarios/vertical_slice.runtime.json",
+        config_path=runtime_config_path,
         display_name=selection.profile.display_name,
         simulation=simulation,
         selection=selection,
@@ -2085,6 +2615,23 @@ def _run_validation(
     dashboard.bind_workflow(services, belief)
 
     if args.decontamination_smoke_test:
+
+        def cad_window(previous):
+            # Observations, public fit and evaluation fields stay separate.
+            # The pre-action fit uses the visible site, never its inventory.
+            records = services.acquire_measurement(20.0)
+            estimate = services.estimate(services.last_measurement, previous)
+            dashboard.refresh_workflow()
+            return estimate, {
+                "measurements": _measurement_rows(services.last_measurement),
+                "public_fit": public_fit(estimate),
+                "positions_m": {d.prim_path: d.position_m.tolist() for d in simulation.detectors},
+                "evaluation_gross_cps": {r.detector_path: r.expected_rate_cps for r in records},
+                "inventory": _treatment_inventory(simulation, decontaminator),
+            }
+
+        belief, before = cad_window(None)
+        evidence["cad_survey"] = {"before": before}
         candidates = generator.generate_decon_actions(belief)
         if not candidates:
             raise RuntimeError("the selected environment generated no decontamination action")
@@ -2105,7 +2652,8 @@ def _run_validation(
             },
         )
         activity_before = _activity_total(activity_path)
-        robot_before = _world_position(stage, robot_config.countermeasure_root)
+        # The asset root is the spawn transform. The wheels move base_link.
+        robot_before = countermeasure_controller.base_pose()
         panel.update(
             "Executing Fukushima articulated contact decontamination",
             0,
@@ -2119,17 +2667,34 @@ def _run_validation(
             dashboard._robot_monitor.finish_action(success=False)
             raise
         dashboard._robot_monitor.finish_action(
-            success=True,
+            success=result.status == ActionStatus.COMPLETED,
+            partial=result.status == ActionStatus.PARTIAL,
             public_details=result.public_details,
         )
+        evidence["operations"] = [
+            {
+                "action": _jsonable(action),
+                "result": _jsonable(result.public_view()),
+            }
+        ]
+        _, after = cad_window(belief)
+        evidence["cad_survey"]["after"] = after
+        evidence["operations"][0]["verification"] = after["measurements"]
         activity_after = _activity_total(activity_path)
-        robot_after = _world_position(stage, robot_config.countermeasure_root)
+        robot_after = countermeasure_controller.base_pose()
         public_details = dict(result.public_details)
         motion = dict(public_details.get("motion_audit", {}))
         accepted_contacts = int(public_details.get("accepted_contacts", 0))
         coverage_fraction = float(motion.get("coverage_fraction", 0.0))
+        recovered = (
+            after["inventory"]["waste_activity_bq"] - before["inventory"]["waste_activity_bq"]
+        )
         invariants = {
             "articulated_action_completed": result.status == ActionStatus.COMPLETED,
+            "activity_accounted": math.isclose(
+                activity_before - activity_after, recovered, rel_tol=0.0, abs_tol=1e-5
+            ),
+            "withdrawn": bool(motion.get("retreat_succeeded")),
             "visible_irregular_surface_reduced": activity_after < activity_before,
             "verified_contacts_recorded": accepted_contacts > 0,
             "meaningful_surface_coverage": coverage_fraction >= 0.35,
@@ -2144,6 +2709,13 @@ def _run_validation(
         payload = {
             "success": not failed,
             "mode": "fukushima_decontamination_smoke_test",
+            "photon_buildup": simulation.configuration.photon_settings,
+            "cad_survey": evidence["cad_survey"],
+            "operations": evidence["operations"],
+            "seed": args.seed,
+            "work_time_capped": False,
+            "transport_statistics": simulation.transport.statistics,
+            "dof_audit": {"arm": countermeasure_controller.arm_limit_audit()},
             "selection": selection.as_dict(),
             "stage": str(stage_path),
             "environment_manifest": (
@@ -2167,7 +2739,9 @@ def _run_validation(
             ),
             "accepted_contacts": accepted_contacts,
             "coverage_fraction": coverage_fraction,
-            "robot_displacement_m": float(np.linalg.norm(robot_after - robot_before)),
+            "base_before_xy_yaw": robot_before.tolist(),
+            "base_after_xy_yaw": robot_after.tolist(),
+            "robot_displacement_m": float(np.linalg.norm(robot_after[:2] - robot_before[:2])),
             "arm_joint_excursion_rad": countermeasure_controller.arm_joint_excursion_rad,
             "transport_geometries": len(simulation.transport.geometry_paths),
             "result": _jsonable(result.public_view()),
@@ -2175,7 +2749,7 @@ def _run_validation(
             "invariants": invariants,
             "failed_invariants": failed,
         }
-        dashboard.set_workflow_view(services.workflow_view())
+        dashboard.refresh_workflow()
         assert camera_eye is not None and camera_target is not None
         _configure_decon_room_camera(
             stage,
@@ -2183,7 +2757,9 @@ def _run_validation(
             target_m=camera_target.translation_m,
         )
         panel.update(
-            "Completed Fukushima articulated contact decontamination",
+            "Completed articulated contact decontamination"
+            if not failed
+            else "Contact decontamination check failed",
             1,
             1,
             payload,
@@ -2212,14 +2788,12 @@ def _run_validation(
         )
 
     if args.interactive:
-        context_view = dashboard.natural_language_context()
         panel.update(
-            "Ready for natural-language operation",
+            "Ready for operator commands",
             0,
             0,
             {
                 "languages": ["en"],
-                "available_actions": len(context_view.available_actions),
                 "local_inference": "llama.cpp + Qwen3-4B GGUF",
             },
         )
@@ -2285,6 +2859,10 @@ def _run_validation(
             "success": True,
             "mode": "interactive",
             "stage": str(stage_path),
+            "runtime_config": str(runtime_config_path),
+            "photon_transport": simulation.configuration.buildup_model.model_name,
+            "photon_buildup": simulation.configuration.photon_settings,
+            "transport_statistics": dict(simulation.transport.statistics),
             "robot_models": {
                 "countermeasure": "Clearpath Ridgeback + Franka Panda",
                 "measurement": "NVIDIA Nova Carter",
@@ -2293,7 +2871,6 @@ def _run_validation(
                 "languages": ["en"],
                 "backend": "bundled llama.cpp",
                 "model": "Qwen3-4B-Q4_K_M.gguf",
-                "available_actions": len(context_view.available_actions),
                 "confirmation_required_for_physical_actions": True,
                 "initial_command": command_result,
             },
@@ -2302,6 +2879,107 @@ def _run_validation(
     total_operations = 8
     completed = 0
     records: list[dict[str, Any]] = []
+    evidence.update(
+        {
+            "seed": args.seed,
+            "evidence_class": EvidenceClass.PHYSICAL_ROBOT_EXECUTION.value,
+            "runtime_config": str(runtime_config_path),
+            "photon_transport": simulation.configuration.buildup_model.model_name,
+            "photon_buildup": simulation.configuration.photon_settings,
+            "policy": args.comparison_policy,
+            "treatment_model": str(args.treatment_model.resolve()),
+            "disturbance_config": (
+                None if args.disturbance_config is None else str(args.disturbance_config.resolve())
+            ),
+            "physics_data_class": json.loads(runtime_config_path.read_text())["physics_data_class"],
+            "stage": str(stage_path),
+            "execution_runtime": _physical_execution_runtime(),
+            "operations": records,
+            "disturbance_configuration": disturbance_config,
+        }
+    )
+    evidence["mobile_screen"] = mobile_screen_properties(stage, robot_config)
+    if args.fit_loading_bay:
+        evidence["loading_bay_prior_m"] = [2.40, 0.0, 0.50]
+
+    def finalize_execution() -> None:
+        evidence["resource_audit"] = {
+            "initial": initial_resource_state,
+            "final": _jsonable(services.workflow_view()["resources"]),
+        }
+        evidence["decontamination_inventory"]["final"] = _treatment_inventory(
+            simulation, decontaminator
+        )
+
+    evidence["decontamination_inventory"] = {
+        "initial": _treatment_inventory(simulation, decontaminator)
+    }
+    evidence["_finalize_execution"] = finalize_execution
+    acquisition = None
+    execution_phase = {"action_id": "initial_survey", "phase": "initial_survey"}
+    if args.record_acquisition:
+        from radcounter.isaac.runtime.acquisition import IsaacTimeResolvedAcquisition
+
+        telemetry_paths = (
+            robot_config.decon_tool_path,
+            robot_config.shield_path,
+            robot_config.measurement_articulation,
+            "/World/MeasurementRobot/chassis_link/Detector",
+        )
+        previous_contact_dwell = np.zeros_like(decontaminator.verified_contact_dwell_s)
+
+        def public_execution_telemetry() -> dict[str, object]:
+            from pxr import UsdGeom
+
+            nonlocal previous_contact_dwell
+            cache = UsdGeom.XformCache()
+            current_dwell = decontaminator.verified_contact_dwell_s.copy()
+            increments = current_dwell - previous_contact_dwell
+            previous_contact_dwell = current_dwell
+            return {
+                **execution_phase,
+                "poses_world": {
+                    path: np.asarray(
+                        cache.GetLocalToWorldTransform(stage.GetPrimAtPath(path)),
+                        dtype=np.float64,
+                    ).T.tolist()
+                    for path in telemetry_paths
+                    if stage.GetPrimAtPath(path).IsValid()
+                },
+                "contact_dwell_increment_s": {
+                    str(int(decontaminator.triangle_indices[index])): float(increments[index])
+                    for index in np.flatnonzero(increments > 0)
+                },
+            }
+
+        acquisition = IsaacTimeResolvedAcquisition(
+            simulation,
+            integration_time_s=args.integration_window_s,
+            maximum_sample_interval_s=args.acquisition_period_s,
+            seed=args.seed,
+            commit_callbacks=(decontaminator.flush,),
+            telemetry=public_execution_telemetry,
+        )
+        def sample_acquisition() -> None:
+            try:
+                acquisition.sample(float(world.current_time))
+            except Exception as error:
+                evidence["acquisition_error"] = f"{type(error).__name__}: {error}"
+                raise
+
+        def finalize_acquisition() -> dict[str, object]:
+            stepper.before_step = None
+            try:
+                acquisition.finish(float(world.current_time))
+            except Exception:
+                evidence["time_resolved_acquisition"] = acquisition.audit()
+                raise
+            return acquisition.audit()
+
+        # The main runner calls this on success and failure before closing Isaac.
+        evidence["_finalize_acquisition"] = finalize_acquisition
+        stepper.before_step = sample_acquisition
+        sample_acquisition()
     initial_robot_position = _world_position(stage, robot_config.measurement_articulation)
     initial_shield_position = _world_position(stage, "/World/LeadShield")
     initial_drum_position = _world_position(stage, "/World/HiddenContaminatedDrum")
@@ -2311,6 +2989,85 @@ def _run_validation(
     initial_spectrum_components = _spectrum_components(
         simulation.expected_spectrum_components(detector_paths=[protected])[protected]
     )
+    # Freeze the evaluator positions before the survey.
+    evaluation_positions = fixed_probe_positions(simulation)
+
+    def snapshot_payload(response):
+        if args.source_isotope and {s.isotope_id for s in simulation.sources} != {
+            args.source_isotope
+        }:
+            raise RuntimeError("trial emitters do not match the declared spectrum")
+        return fixed_probe_payload(simulation, robot_config, response)
+
+    initial_fixed_response = simulation.fixed_response_snapshot(evaluation_positions)
+    fixed_snapshots = [{"phase": "initial", **snapshot_payload(initial_fixed_response)}]
+    evidence["fixed_evaluation"] = {"snapshots": fixed_snapshots}
+    route_vertices = np.asarray(
+        [
+            (-3.0, -2.4, 0.8),
+            (3.0, -2.4, 0.8),
+            (7.0, -2.4, 0.8),
+            (9.0, 0.4, 0.8),
+            (11.1, 1.65, 0.8),
+        ]
+    )
+    route_positions, route_dwell = [], []
+    for start, end in zip(route_vertices[:-1], route_vertices[1:], strict=True):
+        length = float(np.linalg.norm(end - start))
+        pieces = max(1, int(np.ceil(length / 0.25)))
+        route_positions.extend(start + (end - start) * ((i + 0.5) / pieces) for i in range(pieces))
+        route_dwell.extend([length / (0.25 * pieces)] * pieces)
+    route_positions = np.asarray(route_positions)
+    initial_route_response = simulation.fixed_response_snapshot(route_positions)
+
+    def fixed_evaluation_result() -> dict[str, object]:
+        final_fixed = simulation.fixed_response_snapshot(evaluation_positions)
+        final_route = simulation.fixed_response_snapshot(route_positions)
+        route_metrics = compare_fixed_responses(
+            initial_route_response,
+            final_route,
+            route_dwell_s=np.asarray(route_dwell),
+        )
+        return {
+            "quantity": "detector_count_rate_cps",
+            "dose_conversion": "not_applied",
+            "snapshots": fixed_snapshots,
+            "metrics": {
+                **compare_fixed_responses(initial_fixed_response, final_fixed),
+                **{
+                    name: value
+                    for name, value in route_metrics.items()
+                    if name.startswith("route_")
+                },
+            },
+            "task_route": {
+                "role": "fixed_virtual_route_for_evaluation",
+                "speed_m_s": 0.25,
+                "quadrature": "segment_midpoint_max_spacing_0.25_m",
+                "vertices_world_m": route_vertices.tolist(),
+                "dwell_s": route_dwell,
+                "initial": initial_route_response.as_dict(),
+                "final": final_route.as_dict(),
+            },
+        }
+
+    def execute_policy_action(action):
+        """Keep the visible count-policy run on the same controller and physics clock."""
+        if args.headless or args.comparison_policy == "scripted":
+            return _complete(services.execute(action))
+        monitor = dashboard._robot_monitor
+        monitor.begin_action(action)
+        try:
+            result = _complete(services.execute(action))
+        except Exception:
+            monitor.finish_action(success=False)
+            raise
+        monitor.finish_action(
+            success=result.status == ActionStatus.COMPLETED,
+            partial=result.status == ActionStatus.PARTIAL,
+            public_details=result.public_details,
+        )
+        return result
 
     def execute_candidate(
         label: str,
@@ -2320,6 +3077,8 @@ def _run_validation(
         update_residual: bool = True,
     ) -> None:
         nonlocal belief, completed
+        if action_override is not None:
+            candidate = replace(candidate, action=action_override)
         report = checker.evaluate(candidate, resources)
         if not report.feasible:
             action = candidate.action if action_override is None else action_override
@@ -2358,29 +3117,240 @@ def _run_validation(
                 )
             raise RuntimeError(f"{label} is infeasible: {diagnostics}")
         action = candidate.action if action_override is None else action_override
+        execution_phase.update(action_id=action.action_id, phase=label)
         prediction = services.preview(action, belief)
         panel.update(f"Executing: {label}", completed, total_operations, prediction)
-        result = _complete(services.execute(action))
-        if result.status != ActionStatus.COMPLETED:
-            raise RuntimeError(f"{label} failed: {result.public_details}")
-        verification = _complete(services.verify(action))
-        diagnosis = None
-        if update_residual:
-            diagnosis = services.diagnose(prediction, verification)
-            belief = services.update(belief, diagnosis)
-        completed += 1
+        result = execute_policy_action(action)
+        pose_evaluation = {}
+        if (
+            action.target_pose_world is not None
+            and action.target_prim_path
+            and action.action_type
+            in {
+                ActionType.PLACE_SHIELD,
+                ActionType.MOVE_SHIELD,
+                ActionType.MOVE_OBJECT,
+                ActionType.REMOVE_OBJECT,
+            }
+        ):
+            final_position = _world_position(stage, action.target_prim_path)
+            pose_evaluation = {
+                "final_world_position_m": final_position.tolist(),
+                "nominal_target_world_position_m": action.target_pose_world[:3, 3].tolist(),
+                "nominal_target_position_error_m": float(
+                    np.linalg.norm(final_position - action.target_pose_world[:3, 3])
+                ),
+            }
+        # A verification or fit failure must not erase the physical action.
         row = {
             "label": label,
             "action": _jsonable(action),
             "feasibility": _jsonable(report),
             "result": _jsonable(result.public_view()),
-            "verification": _measurement_rows(verification),
-            "diagnosis": _jsonable(diagnosis),
+            "execution_truth": _jsonable(result.truth_details),
+            "pose_evaluation": pose_evaluation,
         }
         records.append(row)
-        dashboard.set_workflow_view(services.workflow_view())
+        if result.status != ActionStatus.COMPLETED:
+            raise RuntimeError(f"{label} failed: {result.public_details}")
+        verification = _complete(services.verify(action))
+        row["verification"] = _measurement_rows(verification)
+        diagnosis = None
+        if update_residual:
+            # The preview uses a nominal treatment or shield factor. The
+            # count policy refits the fresh measurements after execution.
+            if args.comparison_policy == "scripted":
+                diagnosis = services.diagnose(prediction, verification)
+            belief = services.update(belief, diagnosis)
+            if args.comparison_policy != "scripted":
+                row["public_fit"] = public_fit(belief)
+        completed += 1
+        row["diagnosis"] = _jsonable(diagnosis)
+        fixed_snapshots.append(
+            {
+                "phase": label,
+                "timestamp_sim_s": float(world.current_time),
+                **snapshot_payload(simulation.fixed_response_snapshot(evaluation_positions)),
+            }
+        )
+        # Evaluator-only inventory at the shared decision point. A later pass
+        # overwrites the sidecar, so endpoints alone cannot reconstruct it.
+        if completed == 1 and args.comparison_policy != "scripted" and args.record_acquisition:
+            with np.load(activity_path, allow_pickle=False) as surface:
+                fixed_snapshots[-1]["surface_activity_bq"] = surface["activity_bq"].tolist()
+        dashboard.refresh_workflow()
         panel.update(f"Completed: {label}", completed, total_operations, row)
         _hold(app, args.phase_hold_s)
+
+    if args.comparison_policy != "scripted":
+        from radcounter.core.planning.count_feedback import BoundedCountPolicy, CountObservation
+
+        total_operations = 3
+        feedback_detector = "/World/DetectorStations/RemoteDeconRoom"
+        survey_candidate = next(
+            candidate
+            for candidate in generator.generate_measurement_actions(belief)
+            if candidate.action.target_prim_path == feedback_detector
+        )
+        survey_result = execute_policy_action(survey_candidate.action)
+        if survey_result.status != ActionStatus.COMPLETED:
+            records.append(
+                {
+                    "label": "comparison survey navigation",
+                    "action": _jsonable(survey_candidate.action),
+                    "result": _jsonable(survey_result.public_view()),
+                }
+            )
+            raise RuntimeError(
+                f"comparison survey navigation failed: {survey_result.public_details}"
+            )
+        initial_measurement = _complete(services.measure())
+        belief = services.estimate(initial_measurement, None)
+        if not args.headless:
+            dashboard.refresh_workflow()
+
+        def fixed_observation(measurements: Any) -> CountObservation:
+            selected = next(row for row in measurements if row.detector_path == feedback_detector)
+            return CountObservation(
+                int(np.sum(selected.counts)), selected.duration_s, feedback_detector
+            )
+
+        initial_observation = fixed_observation(initial_measurement)
+        latest_observation = initial_observation
+        policy = BoundedCountPolicy(
+            args.comparison_policy, remaining_rate_threshold=args.remaining_rate_target
+        )
+        decisions = []
+        evidence["policy_comparison"] = {
+            "policy_id": args.comparison_policy,
+            "decisions": decisions,
+            "initial_observation": _jsonable(initial_observation),
+            "initial_measurement": _measurement_rows(initial_measurement),
+            "initial_fit": public_fit(belief),
+            "survey_result": _jsonable(survey_result.public_view()),
+            "common_budget": initial_resource_state,
+            "work_time_capped": not args.uncapped_work,
+            "decision_input": "fixed_detector_observed_counts_and_duration_only",
+            "target_remaining_total_rate_fraction": policy.threshold,
+        }
+        for slot in range(3):
+            decision = policy.choose(initial_observation, latest_observation)
+            decisions.append(decision)
+            generator.probe.invalidate_collision_cache()
+            if decision["selected_operation"] == "decontaminate":
+                candidate = generator.generate_decon_actions(belief)[0]
+                action = replace(
+                    candidate.action,
+                    predicted_duration_s=args.decon_duration_s,
+                    parameters={
+                        **candidate.action.parameters,
+                        "duration_s": args.decon_duration_s,
+                        "decon_media": args.decon_duration_s,
+                    },
+                )
+            else:
+                candidates = [
+                    candidate
+                    for candidate in generator.generate_shield_actions(belief)
+                    if (not args.portable_cargo
+                        or candidate.action.target_prim_path == robot_config.shield_path)
+                    and checker.evaluate(candidate, resources).feasible
+                ]
+                if not candidates:
+                    raise RuntimeError("comparison has no physically feasible shield action")
+                if args.portable_cargo and slot == 1:
+                    # After the common wipe, the next task after placement is
+                    # another wipe. A screen at a doorway can seal the only
+                    # way out. Include the controller's placement tolerance.
+                    back = records[0]["action"]["parameters"]["pickup_base_position_m"]
+                    rejected = []
+                    for option in candidates:
+                        planned = option.action
+                        margin = float(planned.parameters.get(
+                            "placement_settle_tolerance_m", services.DEFAULT_PLACEMENT_TOLERANCE_M
+                        ))
+                        exit_path = generator.probe.plan_mobile_route(
+                            planned.parameters["placement_base_position_m"],
+                            back,
+                            moving_robot_path=generator.config.countermeasure_robot_path,
+                            released_object=(
+                                planned.target_prim_path, planned.target_pose_world[:3, 3]
+                            ),
+                            release_margin_m=margin,
+                        )
+                        if exit_path is not None:
+                            candidates = [option]
+                            decision["planned_departure_m"] = [v.tolist() for v in exit_path]
+                            decision["release_margin_m"] = margin
+                            break
+                        rejected.append(planned.action_id)
+                    else:
+                        raise RuntimeError("no reachable screen pose preserves the return route")
+                    decision["blocked_departures"] = rejected
+                candidate, action = candidates[0], candidates[0].action
+                focus = generator._dominant_source(belief)
+                if focus is not None:
+                    decision["shield_focus"] = focus.prim_path
+                    decision["planned_shield_xy_m"] = action.target_pose_world[:2, 3].tolist()
+            if args.portable_cargo and slot == 2 and "planned_departure_m" in decisions[1]:
+                decision["replanned_departure_m"] = action.parameters["pickup_base_route_m"]
+            decision["action_id"] = action.action_id
+            if not args.headless:
+                dashboard.show_count_decision(decision)
+            execute_candidate(
+                f"policy slot {slot + 1}: {decision['selected_operation']}",
+                candidate,
+                action_override=action,
+            )
+            latest_observation = fixed_observation(services.last_verification)
+        if not args.headless:
+            dashboard.show_count_result(
+                _measurement_rows(initial_measurement),
+                _measurement_rows(services.last_verification),
+                policy.threshold,
+            )
+        final_resources = _jsonable(services.workflow_view()["resources"])
+        within_budget = (
+            resources.remaining_work_time_s >= 0
+            and resources.remaining_measurement_time_s >= 0
+            and all(value >= 0 for value in resources.remaining_robot_runtime_s.values())
+        )
+        invariants = {
+            "three_physical_actions_completed": completed == 3,
+            "common_budget_respected": within_budget,
+            "native_transport_used": native_transport_used(
+                simulation.transport.statistics, simulation.configuration.buildup_model.model_name
+            ),
+            "franka_arm_moved": countermeasure_controller.arm_joint_excursion_rad > 0.2,
+            "observations_advance_simulation_time": all(
+                row.started_sim_s is not None and row.completed_sim_s > row.started_sim_s
+                for row in services.last_verification
+            ),
+        }
+        evidence["policy_comparison"].update(
+            {
+                "final_observation": _jsonable(latest_observation),
+                "observed_target_reached": policy.target_reached(
+                    initial_observation, latest_observation
+                ),
+            }
+        )
+        return {
+            **{key: value for key, value in evidence.items() if not key.startswith("_")},
+            "success": all(invariants.values()),
+            "invariants": invariants,
+            "fixed_evaluation": fixed_evaluation_result(),
+            "resource_audit": {"initial": initial_resource_state, "final": final_resources},
+            "transport_statistics": simulation.transport.statistics,
+            "controller_trace": countermeasure_controller.trace,
+            "measurement_controller_trace": measurement_controller.trace,
+            "initial": {"floor_activity_bq": floor_activity_before},
+            "final": {"floor_activity_bq": _activity_total(activity_path)},
+            "dof_audit": {
+                "franka_arm_joint_excursion_rad": countermeasure_controller.arm_joint_excursion_rad,
+                "arm": countermeasure_controller.arm_limit_audit(),
+            },
+        }
 
     measurement_candidates = generator.generate_measurement_actions(belief)
     if len(measurement_candidates) < 4:
@@ -2409,6 +3379,16 @@ def _run_validation(
             )
         result = _complete(services.execute(candidate.action))
         if result.status != ActionStatus.COMPLETED:
+            records.extend(
+                [
+                    *station_executions,
+                    {
+                        "label": "scripted survey navigation",
+                        "action": _jsonable(candidate.action),
+                        "result": _jsonable(result.public_view()),
+                    },
+                ]
+            )
             position = _world_position(stage, robot_config.measurement_articulation)
             target = candidate.action.target_pose_world[:3, 3]
             direct_blockers = _path_blockers(
@@ -2566,7 +3546,7 @@ def _run_validation(
             "belief_revision": _jsonable(belief.revision),
         }
     )
-    dashboard.set_workflow_view(services.workflow_view())
+    dashboard.refresh_workflow()
     panel.update("Completed: final verification", completed, total_operations, records[-1])
 
     floor_activity_after = _activity_total(activity_path)
@@ -2600,6 +3580,7 @@ def _run_validation(
         simulation.expected_spectrum_components(detector_paths=[protected])[protected]
     )
     final_workflow_view = services.workflow_view()
+    fixed_evaluation = fixed_evaluation_result()
     physics_data_class = str(
         json.loads(runtime_config_path.read_text(encoding="utf-8"))["physics_data_class"]
     )
@@ -2621,13 +3602,16 @@ def _run_validation(
         > 0.25,
         "post_action_measurement_available": bool(final_measurement),
         "residual_available": final_diagnosis is not None,
-        "native_transport_used": simulation.transport.statistics["native_trace_calls"] > 0,
+        "native_transport_used": native_transport_used(
+            simulation.transport.statistics, simulation.configuration.buildup_model.model_name
+        ),
         "franka_arm_moved": countermeasure_controller.arm_joint_excursion_rad > 0.2,
         "articulated_countermeasure_robot": len(countermeasure_controller.dof_names) >= 12,
         "articulated_measurement_robot": len(measurement_controller.robot.dof_names) >= 7,
     }
     failed = [name for name, passed in invariants.items() if not passed]
     if failed:
+        evidence["invariants"] = invariants
         raise RuntimeError(f"final GUI invariants failed: {failed}")
 
     return {
@@ -2636,9 +3620,9 @@ def _run_validation(
         "seed": args.seed,
         "physics_data_class": physics_data_class,
         "runtime_config": str(runtime_config_path),
-        "runtime_config_sha256": sha256_file(runtime_config_path),
+        "photon_transport": simulation.configuration.buildup_model.model_name,
+        "photon_buildup": simulation.configuration.photon_settings,
         "stage": str(stage_path),
-        "stage_sha256": sha256_file(stage_path),
         "assets": asset_manifest,
         "robot_models": {
             "countermeasure": "Clearpath Ridgeback + Franka Panda",
@@ -2680,6 +3664,7 @@ def _run_validation(
             "initial": initial_spectrum_components,
             "final": final_spectrum_components,
         },
+        "fixed_evaluation": fixed_evaluation,
         "resource_audit": {
             "initial": initial_resource_state,
             "final": _jsonable(final_workflow_view["resources"]),
@@ -2697,13 +3682,49 @@ def _run_validation(
     }
 
 
+def _finish_evidence(evidence, payload) -> bool:
+    """Finalize independent clocks and inventories once, even on failed actions."""
+    exit_code = 0
+    finalize_acquisition = evidence.pop("_finalize_acquisition", None)
+    if finalize_acquisition is not None:
+        try:
+            evidence["time_resolved_acquisition"] = finalize_acquisition()
+        except Exception as error:
+            exit_code = 1
+            payload["success"] = False
+            payload["acquisition_error"] = f"{type(error).__name__}: {error}"
+    finalize_execution = evidence.pop("_finalize_execution", None)
+    if finalize_execution is not None:
+        try:
+            finalize_execution()
+        except Exception as error:
+            exit_code = 1
+            payload["success"] = False
+            payload["failure_kind"] = "invalid_evidence"
+            payload["evaluation_error"] = f"execution audit: {type(error).__name__}: {error}"
+    if evidence.get("acquisition_error"):
+        exit_code = 1
+        payload["success"] = False
+    return exit_code == 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     from isaacsim import SimulationApp
 
+    headless_cad = args.headless and args.decontamination_smoke_test
+    offline = headless_cad or (args.headless and args.comparison_policy != "scripted")
     app = SimulationApp(
         {
             "headless": args.headless,
+            # Batch comparisons retain local exceptions and diagnostics.
+            # Skip the separate crash-reporting plugin at worker startup.
+            "enable_crashreporter": not offline,
+            # The counter integrates on the physics clock. Offline policy
+            # comparisons do not consume the rendered viewport texture.
+            "disable_viewport_updates": offline,
+            **({"limit_cpu_threads": 4, "extra_args": ["--/app/audio/enabled=false"]}
+               if headless_cad else {}),
             "width": 1600,
             "height": 1000,
             "window_width": 1600,
@@ -2713,6 +3734,7 @@ def main(argv: list[str] | None = None) -> int:
     panel = None
     dashboard = None
     payload: dict[str, Any]
+    evidence: dict[str, Any] = {}
     exit_code = 0
     started = time.perf_counter()
     try:
@@ -2720,7 +3742,9 @@ def main(argv: list[str] | None = None) -> int:
 
         dashboard = RadCounterDashboard("radcounter.gui.validation")
         panel = _ValidationPanel()
-        payload = _run_validation(app, args, panel, dashboard)
+        payload = _run_validation(app, args, panel, dashboard, evidence)
+        if payload.get("success") is not True:
+            exit_code = 1
         if payload.get("evidence_class") == EvidenceClass.PHYSICAL_ROBOT_EXECUTION.value:
             payload["execution_runtime"] = _physical_execution_runtime()
     except Exception as error:
@@ -2740,20 +3764,34 @@ def main(argv: list[str] | None = None) -> int:
             "traceback": traceback.format_exc(),
         }
         print(payload["traceback"], flush=True)
+    if not _finish_evidence(evidence, payload):
+        exit_code = 1
+    payload = {**evidence, **payload}
     payload["wall_time_s"] = time.perf_counter() - started
     _atomic_json(args.artifact, payload)
+    printed = (
+        {name: payload.get(name) for name in ("success", "error", "seed", "wall_time_s")}
+        if args.record_acquisition
+        else payload
+    )
     print(
-        json.dumps({"validation_artifact": str(args.artifact), **payload}, default=str), flush=True
+        json.dumps({"validation_artifact": str(args.artifact), **printed}, default=str), flush=True
     )
     if panel is not None and not args.interactive:
         panel.finish(exit_code == 0, args.artifact)
         total = 7 if args.complex_natural_language_validation else 8
+        completed = 0
+        if args.comparison_policy != "scripted":
+            total = 3
+            completed = sum(
+                op["result"]["status"] == "completed" for op in payload.get("operations", [])
+            )
         disposition = "remains open for inspection" if args.keep_open else "will close"
         panel.update(
             f"PASS - GUI {disposition}" if exit_code == 0 else f"FAIL - GUI {disposition}",
-            total if exit_code == 0 else 0,
+            total if exit_code == 0 else completed,
             total,
-            payload,
+            printed,
         )
     elif panel is not None and exit_code != 0:
         panel.finish(False, args.artifact)

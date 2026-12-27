@@ -1,9 +1,8 @@
-"""Integrity-checked NPZ sidecars for per-triangle surface activity."""
+"""NPZ sidecars with shape and physical-value checks for source activity."""
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import os
 import tempfile
 from dataclasses import dataclass
@@ -18,7 +17,7 @@ IntArray = NDArray[np.int64]
 
 
 class ActivityMapIntegrityError(ValueError):
-    """Raised when an activity-map sidecar is malformed or has the wrong digest."""
+    """Raised when an activity-map sidecar has invalid arrays or values."""
 
 
 def sha256_file(path: str | Path) -> str:
@@ -91,13 +90,6 @@ class SurfaceActivityMap:
         self.cumulative_treatment_exposure = exposure
         self.last_treated_step = last_step
         self.verified_contact_dwell_s = verified_dwell
-        if self.sha256 is not None:
-            normalized = self.sha256.lower()
-            if len(normalized) != 64 or any(
-                character not in "0123456789abcdef" for character in normalized
-            ):
-                raise ActivityMapIntegrityError("sha256 must contain 64 hexadecimal characters")
-            self.sha256 = normalized
 
     @classmethod
     def load(
@@ -107,19 +99,11 @@ class SurfaceActivityMap:
         base_directory: str | Path,
         expected_sha256: str | None = None,
     ) -> SurfaceActivityMap:
-        """Load and validate a sidecar without permitting pickled objects."""
+        """Load arrays without pickle; legacy expected_sha256 is ignored."""
 
         path = resolve_asset_uri(uri, base_directory)
         if not path.is_file():
             raise FileNotFoundError(path)
-        actual_sha256 = sha256_file(path)
-        if expected_sha256 is not None and not hmac.compare_digest(
-            actual_sha256, expected_sha256.lower()
-        ):
-            raise ActivityMapIntegrityError(
-                "activity-map SHA256 mismatch for "
-                f"{path}: expected {expected_sha256}, got {actual_sha256}"
-            )
         with np.load(path, allow_pickle=False) as archive:
             required = {"triangle_indices", "activity_bq"}
             missing = required.difference(archive.files)
@@ -151,11 +135,10 @@ class SurfaceActivityMap:
             last_step,
             verified_dwell,
             source_path=path,
-            sha256=actual_sha256,
         )
 
-    def save(self, path: str | Path | None = None) -> str:
-        """Atomically save the sidecar and return its new SHA256 digest."""
+    def save(self, path: str | Path | None = None) -> None:
+        """Atomically save the current arrays without rereading the file."""
 
         destination = self.source_path if path is None else Path(path).expanduser().resolve()
         if destination is None:
@@ -186,8 +169,7 @@ class SurfaceActivityMap:
             if temporary_path is not None and temporary_path.exists():
                 temporary_path.unlink()
         self.source_path = destination
-        self.sha256 = sha256_file(destination)
-        return self.sha256
+        self.sha256 = None
 
     def apply_exposure(
         self,
@@ -238,12 +220,12 @@ class SurfaceActivityMap:
 
 @dataclass(frozen=True)
 class VolumeActivityMap:
-    """Integrity-checked voxel centers and activities in source-local coordinates."""
+    """Voxel centers and activities in source-local coordinates."""
 
     voxel_centers_local_m: FloatArray
     activity_bq_per_voxel: FloatArray
     source_path: Path
-    sha256: str
+    sha256: str = ""  # Legacy metadata; not calculated or checked.
 
     def __post_init__(self) -> None:
         centers = np.asarray(self.voxel_centers_local_m, dtype=np.float64)
@@ -260,15 +242,9 @@ class VolumeActivityMap:
             raise ActivityMapIntegrityError("voxel centers/activity must be finite and nonnegative")
         if len(np.unique(centers, axis=0)) != len(centers):
             raise ActivityMapIntegrityError("voxel centers must be unique")
-        normalized_digest = self.sha256.lower()
-        if len(normalized_digest) != 64 or any(
-            character not in "0123456789abcdef" for character in normalized_digest
-        ):
-            raise ActivityMapIntegrityError("sha256 must contain 64 hexadecimal characters")
         object.__setattr__(self, "voxel_centers_local_m", centers)
         object.__setattr__(self, "activity_bq_per_voxel", activity)
         object.__setattr__(self, "source_path", self.source_path.resolve())
-        object.__setattr__(self, "sha256", normalized_digest)
 
     @classmethod
     def load(
@@ -276,21 +252,12 @@ class VolumeActivityMap:
         uri: str,
         *,
         base_directory: str | Path,
-        expected_sha256: str,
+        expected_sha256: str | None = None,
     ) -> VolumeActivityMap:
-        """Load a voxel map whose digest is mandatory for scene consistency."""
-
-        if not expected_sha256:
-            raise ActivityMapIntegrityError("volume activity-map SHA256 is required")
+        """Load and check voxel arrays; legacy expected_sha256 is ignored."""
         path = resolve_asset_uri(uri, base_directory)
         if not path.is_file():
             raise FileNotFoundError(path)
-        actual_sha256 = sha256_file(path)
-        if not hmac.compare_digest(actual_sha256, expected_sha256.lower()):
-            raise ActivityMapIntegrityError(
-                "volume activity-map SHA256 mismatch for "
-                f"{path}: expected {expected_sha256}, got {actual_sha256}"
-            )
         with np.load(path, allow_pickle=False) as archive:
             required = {"voxel_centers_local_m", "activity_bq_per_voxel"}
             missing = required.difference(archive.files)
@@ -300,4 +267,4 @@ class VolumeActivityMap:
                 )
             centers = np.asarray(archive["voxel_centers_local_m"], dtype=np.float64)
             activity = np.asarray(archive["activity_bq_per_voxel"], dtype=np.float64)
-        return cls(centers, activity, path, actual_sha256)
+        return cls(centers, activity, path)

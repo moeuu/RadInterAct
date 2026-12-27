@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
+
+import numpy as np
 
 from radcounter.core.environment.streaming import (
     EnvironmentStreamingIndex,
@@ -34,22 +37,33 @@ class LargeEnvironmentUsdWriter:
 
         for tile in index.tiles:
             for lod in tile.lods:
-                payload_path = payload_directory / f"{tile.tile_id}.lod{lod.level}.usda"
+                payload_path = payload_directory / f"{tile.tile_id}.lod{lod.level}.usdc"
                 payload_stage = Usd.Stage.CreateNew(str(payload_path))
                 payload_stage.SetMetadata("metersPerUnit", 1.0)
                 UsdGeom.SetStageUpAxis(payload_stage, UsdGeom.Tokens.z)
                 root = UsdGeom.Xform.Define(payload_stage, "/EnvironmentTile")
                 payload_stage.SetDefaultPrim(root.GetPrim())
                 for mesh_index, mesh in enumerate(load_tile_lod(lod.uri)):
+                    if not len(mesh.triangles):
+                        continue
+                    visible = bool(mesh.metadata.get("visual", True))
+                    if lod.level > 0 and not visible:
+                        continue
                     name = _safe_name(f"{mesh.name}_{mesh_index:03d}")
                     usd_mesh = UsdGeom.Mesh.Define(
                         payload_stage,
                         f"/EnvironmentTile/{name}",
                     )
-                    usd_mesh.CreatePointsAttr(
-                        Vt.Vec3fArray.FromNumpy(mesh.vertices_m.astype("float32"))
+                    vertices = mesh.vertices_m.astype(np.float32)
+                    usd_mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices))
+                    usd_mesh.CreateExtentAttr(
+                        Vt.Vec3fArray.FromNumpy(
+                            np.stack((vertices.min(axis=0), vertices.max(axis=0)))
+                        )
                     )
-                    usd_mesh.CreateFaceVertexCountsAttr(Vt.IntArray([3] * len(mesh.triangles)))
+                    usd_mesh.CreateFaceVertexCountsAttr(
+                        Vt.IntArray.FromNumpy(np.full(len(mesh.triangles), 3, dtype=np.int32))
+                    )
                     usd_mesh.CreateFaceVertexIndicesAttr(
                         Vt.IntArray.FromNumpy(mesh.triangles.astype("int32").reshape(-1))
                     )
@@ -57,7 +71,7 @@ class LargeEnvironmentUsdWriter:
                     prim = usd_mesh.GetPrim()
                     material_id = str(mesh.metadata.get("material_id", "default"))
                     prim.CreateAttribute(
-                        "rad:material:id",
+                        "rad:visual:materialId",
                         Sdf.ValueTypeNames.String,
                     ).Set(material_id)
                     prim.CreateAttribute(
@@ -68,8 +82,27 @@ class LargeEnvironmentUsdWriter:
                         "rad:stream:lod",
                         Sdf.ValueTypeNames.Int,
                     ).Set(lod.level)
+                    if not visible:
+                        usd_mesh.MakeInvisible()
                     if lod.level == 0 and bool(mesh.metadata.get("collision", True)):
-                        UsdPhysics.CollisionAPI.Apply(prim)
+                        UsdPhysics.CollisionAPI.Apply(prim).CreateCollisionEnabledAttr().Set(True)
+                        approximation = mesh.metadata.get(
+                            "collision_approximation", "triangle_mesh"
+                        )
+                        if approximation != "none":
+                            token = "convexHull" if approximation == "convex_hull" else "none"
+                            UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr().Set(
+                                token
+                            )
+                    if lod.level == 0 and bool(mesh.metadata.get("radiation_enabled", False)):
+                        prim.CreateAttribute(
+                            "rad:material:id",
+                            Sdf.ValueTypeNames.String,
+                        ).Set(material_id)
+                        prim.CreateAttribute(
+                            "rad:material:mode",
+                            Sdf.ValueTypeNames.String,
+                        ).Set("solid")
                         prim.CreateAttribute(
                             "rad:transport:enabled",
                             Sdf.ValueTypeNames.Bool,
@@ -84,19 +117,25 @@ class LargeEnvironmentUsdWriter:
         stage.SetDefaultPrim(world.GetPrim())
         root = UsdGeom.Xform.Define(stage, "/World/Environment")
         root_prim = root.GetPrim()
+        index_uri = os.path.relpath(Path(index_path).expanduser().resolve(), target.parent)
         root_prim.CreateAttribute(
             "rad:stream:indexUri",
             Sdf.ValueTypeNames.Asset,
-        ).Set(Sdf.AssetPath(str(Path(index_path).expanduser().resolve())))
+        ).Set(Sdf.AssetPath(index_uri))
         root_prim.CreateAttribute(
             "rad:stream:enabled",
             Sdf.ValueTypeNames.Bool,
         ).Set(True)
+        root_prim.CreateAttribute(
+            "rad:stream:indexSchema",
+            Sdf.ValueTypeNames.String,
+        ).Set(index.schema)
 
         for tile in index.tiles:
+            prim_name = _safe_name(tile.tile_id.replace("+", "p").replace("-", "n"))
             tile_prim = UsdGeom.Xform.Define(
                 stage,
-                f"/World/Environment/{_safe_name(tile.tile_id)}",
+                f"/World/Environment/{prim_name}",
             ).GetPrim()
             tile_prim.CreateAttribute(
                 "rad:stream:tileId",

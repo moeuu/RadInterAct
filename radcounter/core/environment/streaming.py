@@ -8,9 +8,9 @@ code never needs to materialize the complete normalized environment.
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,8 @@ import numpy as np
 
 from .models import EnvironmentStreamingConfig
 
-_INDEX_SCHEMA = "radcounter.environment-streaming.v1"
+_INDEX_SCHEMA = "radcounter.environment-streaming.v2"
+_LEGACY_SCHEMA = "radcounter.environment-streaming.v1"
 
 
 @dataclass(frozen=True)
@@ -45,11 +46,7 @@ class EnvironmentTile:
         ) * 0.5
 
     def lod(self, level: int) -> TileLod:
-        by_level = {item.level: item for item in self.lods}
-        if level in by_level:
-            return by_level[level]
-        available = sorted(by_level)
-        return by_level[min(available, key=lambda value: abs(value - level))]
+        return min(self.lods, key=lambda item: (abs(item.level - level), item.level))
 
 
 @dataclass(frozen=True)
@@ -60,6 +57,10 @@ class EnvironmentStreamingIndex:
     config: Mapping[str, Any]
     tiles: tuple[EnvironmentTile, ...]
     schema: str = _INDEX_SCHEMA
+
+    @cached_property
+    def _spatial(self) -> _TileBoundsIndex:
+        return _TileBoundsIndex(self.tiles)
 
     def save(self, path: str | Path) -> Path:
         target = Path(path).expanduser().resolve()
@@ -91,7 +92,7 @@ class EnvironmentStreamingIndex:
     def load(cls, path: str | Path) -> EnvironmentStreamingIndex:
         source = Path(path).expanduser().resolve()
         payload = json.loads(source.read_text(encoding="utf-8"))
-        if payload.get("schema") != _INDEX_SCHEMA:
+        if payload.get("schema") not in {_INDEX_SCHEMA, _LEGACY_SCHEMA}:
             raise ValueError(f"Unsupported streaming index: {payload.get('schema')!r}")
         tiles = []
         for item in payload["tiles"]:
@@ -99,9 +100,7 @@ class EnvironmentStreamingIndex:
             resolved_lods = tuple(
                 TileLod(
                     level=lod.level,
-                    uri=str((source.parent / lod.uri).resolve())
-                    if not Path(lod.uri).is_absolute()
-                    else lod.uri,
+                    uri=str(source.parent / lod.uri),
                     triangle_count=lod.triangle_count,
                     vertex_count=lod.vertex_count,
                 )
@@ -122,6 +121,7 @@ class EnvironmentStreamingIndex:
             tile_size_m=float(payload["tile_size_m"]),
             config=payload["config"],
             tiles=tuple(tiles),
+            schema=payload["schema"],
         )
 
     def intersecting_segments(
@@ -132,18 +132,21 @@ class EnvironmentStreamingIndex:
     ) -> set[str]:
         origins = np.atleast_2d(np.asarray(origins_m, dtype=np.float64))
         targets = np.atleast_2d(np.asarray(targets_m, dtype=np.float64))
-        if origins.shape != targets.shape or origins.shape[1] != 3:
+        if origins.shape != targets.shape or origins.ndim != 2 or origins.shape[1] != 3:
             raise ValueError("origins_m and targets_m must both have shape (N, 3)")
-        selected: set[str] = set()
-        for tile in self.tiles:
-            lower = np.asarray(tile.bounds_min_m) - padding_m
-            upper = np.asarray(tile.bounds_max_m) + padding_m
-            if any(
-                _segment_intersects_aabb(a, b, lower, upper)
-                for a, b in zip(origins, targets, strict=True)
-            ):
-                selected.add(tile.tile_id)
-        return selected
+        if not np.isfinite(origins).all() or not np.isfinite(targets).all():
+            raise ValueError("radiation segment coordinates must be finite")
+        if not np.isfinite(padding_m) or padding_m < 0.0:
+            raise ValueError("radiation segment padding must be finite and nonnegative")
+        if not len(origins):
+            return set()
+        if self.schema == _LEGACY_SCHEMA:
+            raise ValueError(
+                "Rebuild the legacy streaming index and its USD before radiation tracing. "
+                "Legacy tiles could split solid geometry and omit cross-cell bounds."
+            )
+        hits = self._spatial.intersections(origins, targets, padding_m)
+        return {self.tiles[i].tile_id for i in hits}
 
 
 @dataclass(frozen=True)
@@ -186,25 +189,45 @@ class LargeEnvironmentBuilder:
         tile_directory = output / "tiles"
         tile_directory.mkdir(parents=True, exist_ok=True)
         buckets: dict[tuple[int, int, int], list[TileMesh]] = {}
+        collision = getattr(getattr(scene, "import_config", None), "collision", None)
 
         for mesh_index, mesh in enumerate(scene.meshes):
             vertices = _mesh_vertices(mesh)
             triangles = _mesh_triangles(mesh)
             if len(triangles) == 0:
                 continue
+            metadata = _mesh_metadata(mesh)
+            if collision is not None:
+                metadata["collision"] = collision.enabled and metadata.get("collision", True)
+                metadata["collision_approximation"] = collision.approximation.value
+            name = _mesh_name(mesh, mesh_index)
+            if metadata.get("radiation_enabled", False):
+                # Embree interprets intervals per mesh. Splitting a solid into
+                # open tile fragments breaks that interval pairing.
+                compact_vertices, compact_triangles = _compact_mesh(vertices, triangles)
+                center = (compact_vertices.min(axis=0) + compact_vertices.max(axis=0)) * 0.5
+                key = tuple(int(value) for value in np.floor(center / config.tile_size_m))
+                buckets.setdefault(key, []).append(
+                    TileMesh(name, compact_vertices, compact_triangles, metadata)
+                )
+                continue
             centroids = vertices[triangles].mean(axis=1)
             keys = np.floor(centroids / config.tile_size_m).astype(np.int64)
-            unique_keys, inverse = np.unique(keys, axis=0, return_inverse=True)
-            for local_key_index, key_array in enumerate(unique_keys):
-                selected = triangles[inverse == local_key_index]
+            unique_keys, inverse, counts = np.unique(
+                keys, axis=0, return_inverse=True, return_counts=True
+            )
+            order = np.argsort(inverse, kind="stable")
+            groups = np.split(order, counts.cumsum()[:-1])
+            for key_array, group in zip(unique_keys, groups, strict=True):
+                selected = triangles[group]
                 compact_vertices, compact_triangles = _compact_mesh(vertices, selected)
                 key = tuple(int(value) for value in key_array)
                 buckets.setdefault(key, []).append(
                     TileMesh(
-                        name=f"{_mesh_name(mesh, mesh_index)}_{len(buckets.get(key, [])):03d}",
+                        name=f"{name}_{len(buckets.get(key, [])):03d}",
                         vertices_m=compact_vertices,
                         triangles=compact_triangles,
-                        metadata=_mesh_metadata(mesh),
+                        metadata=metadata,
                     )
                 )
 
@@ -230,8 +253,7 @@ class LargeEnvironmentBuilder:
                             vertex_count=sum(len(mesh.vertices_m) for mesh in lod_meshes),
                         )
                     )
-                lower = np.asarray(grid, dtype=np.float64) * config.tile_size_m
-                upper = lower + config.tile_size_m
+                lower, upper = _shard_bounds(shard)
                 tiles.append(
                     EnvironmentTile(
                         tile_id=tile_id,
@@ -264,49 +286,69 @@ class WorkingSetSelector:
     def __init__(self, index: EnvironmentStreamingIndex) -> None:
         self.index = index
         self.config = EnvironmentStreamingConfig.model_validate(index.config)
+        self._tile_numbers = {tile.tile_id: i for i, tile in enumerate(index.tiles)}
 
     def select(
         self,
         focus_points_m: Sequence[Sequence[float]],
         *,
+        visual_focus_points_m: Sequence[Sequence[float]] = (),
         loaded: Mapping[str, int] | None = None,
         pinned_lod0: Iterable[str] = (),
+        overview: bool = False,
     ) -> dict[str, int]:
-        points = np.asarray(focus_points_m, dtype=np.float64)
-        if points.size == 0:
-            points = np.asarray([self.config.initial_focus_world_m], dtype=np.float64)
-        points = np.atleast_2d(points)
+        physics_points = _focus_array(focus_points_m)
+        camera_points = _focus_array(visual_focus_points_m)
+        if len(physics_points) == 0 and len(camera_points) == 0:
+            physics_points = np.asarray([self.config.initial_focus_world_m], dtype=np.float64)
         loaded = loaded or {}
-        forced = set(pinned_lod0)
+        forced = {self._tile_numbers[tile_id] for tile_id in pinned_lod0}
+        physics = self.index._spatial.nearby(physics_points, self.config.physics_radius_m)
+        visual_points = np.concatenate((physics_points, camera_points))
+        visual = self.index._spatial.nearby(visual_points, self.config.visual_radius_m)
+        if loaded and self.config.unload_hysteresis_m > 0.0:
+            # Hysteresis applies only to the existing working set. Avoid
+            # searching the enlarged radius for every other tile.
+            resident = np.asarray([self._tile_numbers[tile_id] for tile_id in loaded])
+            distances = self.index._spatial.distances(visual_points, resident)
+            keep_radius = self.config.visual_radius_m + self.config.unload_hysteresis_m
+            visual.update(
+                (int(number), float(distance))
+                for number, distance in zip(resident, distances, strict=True)
+                if distance <= keep_radius
+            )
         ranked: list[tuple[int, float, str, int, int]] = []
-
-        for tile in self.index.tiles:
-            distance = min(_point_aabb_distance(point, tile) for point in points)
-            keep_radius = self.config.visual_radius_m
-            if tile.tile_id in loaded:
-                keep_radius += self.config.unload_hysteresis_m
-            if tile.tile_id in forced:
-                lod = 0
-                priority = 0
-            elif distance <= self.config.physics_radius_m:
-                lod = 0
-                priority = 1
-            elif distance <= keep_radius:
-                lod = self._lod_for_distance(distance)
-                priority = 2
+        for number in forced | physics.keys() | visual.keys():
+            tile = self.index.tiles[number]
+            distance = visual.get(number, float("inf"))
+            priority = 0 if number in forced else 1 if number in physics else 2
+            if priority < 2:
+                info = tile.lod(0)
+                if info.level != 0:
+                    raise ValueError(f"Physical tile {tile.tile_id} has no LOD0")
             else:
-                continue
-            info = tile.lod(lod)
+                display_lods = (lod for lod in tile.lods if lod.level > 0)
+                if overview:
+                    # Favor broad coverage when the camera frames the whole site.
+                    info = max(display_lods, key=lambda lod: lod.level, default=None)
+                else:
+                    desired = max(1, self._lod_for_distance(distance))
+                    info = min(
+                        display_lods,
+                        key=lambda lod: (abs(lod.level - desired), lod.level),
+                        default=None,
+                    )
+                if info is None:
+                    continue
             ranked.append((priority, distance, tile.tile_id, info.level, info.triangle_count))
 
         ranked.sort()
         selected: dict[str, int] = {}
         triangles = 0
         for priority, _distance, tile_id, lod, count in ranked:
-            is_forced = priority == 0
-            if not is_forced and len(selected) >= self.config.max_loaded_tiles:
+            if priority == 2 and len(selected) >= self.config.max_loaded_tiles:
                 continue
-            if not is_forced and triangles + count > self.config.max_loaded_triangles:
+            if priority == 2 and triangles + count > self.config.max_loaded_triangles:
                 continue
             selected[tile_id] = lod
             triangles += count
@@ -384,6 +426,9 @@ def _pack_shards(
 ) -> tuple[tuple[TileMesh, ...], ...]:
     pieces: list[TileMesh] = []
     for mesh in meshes:
+        if mesh.metadata.get("radiation_enabled", False):
+            pieces.append(mesh)
+            continue
         for start in range(0, len(mesh.triangles), maximum_triangles):
             vertices, triangles = _compact_mesh(
                 mesh.vertices_m,
@@ -404,6 +449,15 @@ def _pack_shards(
     if current:
         shards.append(current)
     return tuple(tuple(shard) for shard in shards)
+
+
+def _shard_bounds(
+    shard: Sequence[TileMesh],
+) -> tuple[np.ndarray, np.ndarray]:
+    # Bounds must also include any rounding introduced by the float32 payload.
+    lower = np.min([mesh.vertices_m.min(axis=0) for mesh in shard], axis=0).astype(np.float32)
+    upper = np.max([mesh.vertices_m.max(axis=0) for mesh in shard], axis=0).astype(np.float32)
+    return lower, upper
 
 
 def _cluster_mesh(mesh: TileMesh, cell_m: float) -> TileMesh:
@@ -443,33 +497,116 @@ def _write_tile(path: Path, meshes: Sequence[TileMesh]) -> None:
     np.savez_compressed(path, **payload)
 
 
-def _point_aabb_distance(point: np.ndarray, tile: EnvironmentTile) -> float:
-    lower = np.asarray(tile.bounds_min_m)
-    upper = np.asarray(tile.bounds_max_m)
-    delta = np.maximum(np.maximum(lower - point, point - upper), 0.0)
-    return float(np.linalg.norm(delta))
+def _focus_array(points: Sequence[Sequence[float]]) -> np.ndarray:
+    values = np.asarray(points, dtype=np.float64)
+    if values.shape == (0,):
+        return values.reshape((0, 3))
+    values = np.atleast_2d(values)
+    if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+        raise ValueError("focus point coordinates must be a finite (N, 3) array")
+    return values
 
 
-def _segment_intersects_aabb(
-    origin: np.ndarray,
-    target: np.ndarray,
-    lower: np.ndarray,
-    upper: np.ndarray,
-) -> bool:
-    direction = target - origin
-    t_min, t_max = 0.0, 1.0
-    for axis in range(3):
-        if math.isclose(float(direction[axis]), 0.0, abs_tol=1e-12):
-            if origin[axis] < lower[axis] or origin[axis] > upper[axis]:
-                return False
-            continue
-        inverse = 1.0 / direction[axis]
-        near = (lower[axis] - origin[axis]) * inverse
-        far = (upper[axis] - origin[axis]) * inverse
-        if near > far:
-            near, far = far, near
-        t_min = max(t_min, float(near))
-        t_max = min(t_max, float(far))
-        if t_min > t_max:
-            return False
-    return True
+@dataclass(frozen=True)
+class _BoundsNode:
+    lower: np.ndarray
+    upper: np.ndarray
+    tiles: np.ndarray | None
+    children: tuple[_BoundsNode, ...] = ()
+
+
+class _TileBoundsIndex:
+    """Static AABB hierarchy; tiles may span several cells or share one grid key."""
+
+    def __init__(self, tiles: Sequence[EnvironmentTile]) -> None:
+        self.lower = np.asarray([tile.bounds_min_m for tile in tiles]).reshape((-1, 3))
+        self.upper = np.asarray([tile.bounds_max_m for tile in tiles]).reshape((-1, 3))
+        if not np.isfinite(self.lower).all() or not np.isfinite(self.upper).all():
+            raise ValueError("tile bounds must be finite")
+        if np.any(self.lower > self.upper):
+            raise ValueError("tile lower bounds must not exceed upper bounds")
+        centers = (self.lower + self.upper) * 0.5
+
+        def split(numbers: np.ndarray) -> _BoundsNode:
+            lower = self.lower[numbers].min(axis=0)
+            upper = self.upper[numbers].max(axis=0)
+            if len(numbers) <= 24:
+                return _BoundsNode(lower, upper, numbers)
+            axis = int(np.ptp(centers[numbers], axis=0).argmax())
+            middle = len(numbers) // 2
+            order = np.argpartition(centers[numbers, axis], middle)
+            left, right = numbers[order[:middle]], numbers[order[middle:]]
+            return _BoundsNode(lower, upper, None, (split(left), split(right)))
+
+        self.root = split(np.arange(len(tiles))) if tiles else None
+
+    @staticmethod
+    def _distances(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        delta = np.maximum(np.maximum(lower - points, points - upper), 0.0)
+        return np.linalg.norm(delta, axis=-1)
+
+    def distances(self, points: np.ndarray, tiles: np.ndarray) -> np.ndarray:
+        return self._distances(
+            points[:, None, :], self.lower[tiles], self.upper[tiles]
+        ).min(axis=0)
+
+    def nearby(self, points: np.ndarray, radius: float) -> dict[int, float]:
+        nearby: dict[int, float] = {}
+
+        def visit(node: _BoundsNode, candidates: np.ndarray) -> None:
+            relevant = candidates[self._distances(candidates, node.lower, node.upper) <= radius]
+            if not len(relevant):
+                return
+            if node.children:
+                for child in node.children:
+                    visit(child, relevant)
+            else:
+                assert node.tiles is not None
+                distances = self.distances(relevant, node.tiles)
+                nearby.update(
+                    (int(number), float(distance))
+                    for number, distance in zip(node.tiles, distances, strict=True)
+                    if distance <= radius
+                )
+
+        if self.root is not None and len(points):
+            visit(self.root, points)
+        return nearby
+
+    def intersections(
+        self, origins: np.ndarray, targets: np.ndarray, padding: float
+    ) -> set[int]:
+        intersected: set[int] = set()
+        directions = targets - origins
+        parallel = directions == 0.0
+        slope = np.where(parallel, 1.0, directions)
+
+        def hits(numbers: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+            start = origins[numbers]
+            lo, hi = lower - padding, upper + padding
+            along = parallel[numbers]
+            first = (lo - start) / slope[numbers]
+            second = (hi - start) / slope[numbers]
+            entry = np.where(along, 0.0, np.minimum(first, second)).max(axis=1)
+            exit_ = np.where(along, 1.0, np.maximum(first, second)).min(axis=1)
+            outside = np.any(along & ((start < lo) | (start > hi)), axis=1)
+            return ~outside & (np.maximum(entry, 0.0) <= np.minimum(exit_, 1.0))
+
+        def visit(node: _BoundsNode, numbers: np.ndarray) -> None:
+            numbers = numbers[hits(numbers, node.lower, node.upper)]
+            if not len(numbers):
+                return
+            if node.children:
+                for child in node.children:
+                    visit(child, numbers)
+            else:
+                assert node.tiles is not None
+                intersected.update(
+                    int(tile)
+                    for tile in node.tiles
+                    if hits(numbers, self.lower[tile], self.upper[tile]).any()
+                )
+
+        if self.root is not None:
+            visit(self.root, np.arange(len(origins)))
+        return intersected

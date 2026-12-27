@@ -6,17 +6,23 @@ import hashlib
 import importlib
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from radcounter.isaac.runtime.scene_prim_index import RadiationPrimIndex
+from radcounter.isaac.usd.streaming_runtime import LargeEnvironmentRuntime, RadiationTileLease
 
-from radcounter.core.models.radiation import MaterialSpec
+from radcounter.core.models.radiation import DetectorSpec, DirectionalDetectorSpec, MaterialSpec
 from radcounter.core.radiation.backend import PathLengthBatch
 from radcounter.core.radiation.materials import MaterialTable, interpolate_attenuation_m_inv
+from radcounter.core.radiation.multiple_scatter import MultipleScatterModel
+from radcounter.core.radiation.partial_cache import segment_indices_in_bounds
 from radcounter.core.radiation.sampling import sample_surface_triangles
 from radcounter.core.radiation.scatter import (
     PhotonBuildupModel,
@@ -24,10 +30,14 @@ from radcounter.core.radiation.scatter import (
     ReferenceCalibratedBuildupModel,
     load_buildup_data,
 )
-from radcounter.core.scene import SurfaceActivityMap, VolumeActivityMap
+from radcounter.core.scene import SurfaceActivityMap, VolumeActivityMap, resolve_asset_uri
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
+MeshVertices = NDArray[np.float32 | np.float64]
+MeshTriangles = NDArray[np.uint32 | np.int64]
+MaterialSignature = tuple[str, str, float, float]
+_NATIVE_ROUNDOFF = 8 * np.finfo(np.float32).eps
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,52 +46,35 @@ class RuntimeLine:
     yield_per_decay: float
 
 
-@dataclass(frozen=True, slots=True)
-class RuntimeDetector:
-    detector_id: str
-    energy_bin_edges_keV: FloatArray
-    response_energy_keV: FloatArray
-    effective_area_m2_per_bin: FloatArray
-    background_cps_per_bin: FloatArray
-    dead_time_s: float
+# The simulator and the public forward model must use the same channel
+# definitions, interpolation and validation for a given calibration.
+RuntimeDetector = DetectorSpec
 
-    def __post_init__(self) -> None:
-        bin_count = len(self.energy_bin_edges_keV) - 1
-        if bin_count < 1 or np.any(np.diff(self.energy_bin_edges_keV) <= 0.0):
-            raise ValueError("runtime detector bin edges must be strictly increasing")
-        if len(self.response_energy_keV) < 2 or np.any(np.diff(self.response_energy_keV) <= 0.0):
-            raise ValueError("runtime detector response energies must be strictly increasing")
-        if self.effective_area_m2_per_bin.shape != (len(self.response_energy_keV), bin_count):
-            raise ValueError("runtime detector effective-area response dimensions are invalid")
-        if self.background_cps_per_bin.shape != (bin_count,):
-            raise ValueError("runtime detector background must match output bins")
-        if np.any(self.effective_area_m2_per_bin < 0.0) or np.any(
-            self.background_cps_per_bin < 0.0
-        ):
-            raise ValueError("runtime detector response/background must be nonnegative")
 
-    @property
-    def energy_bin_count(self) -> int:
-        return len(self.energy_bin_edges_keV) - 1
-
-    def effective_area_m2(self, energies_keV: FloatArray) -> FloatArray:
-        energies = np.asarray(energies_keV, dtype=np.float64)
-        if np.any(energies < self.response_energy_keV[0]) or np.any(
-            energies > self.response_energy_keV[-1]
-        ):
-            raise ValueError(
-                f"detector {self.detector_id} response does not cover all incident energies"
-            )
-        return np.column_stack(
-            [
-                np.interp(
-                    energies,
-                    self.response_energy_keV,
-                    self.effective_area_m2_per_bin[:, bin_index],
-                )
-                for bin_index in range(self.energy_bin_count)
-            ]
+def _runtime_detector(detector_id: str, spec: Mapping[str, Any], directory: Path) -> DetectorSpec:
+    if "response_npz" in spec:
+        if any(k in spec for k in (
+            "response_energy_keV", "effective_area_m2_per_bin", "angular_area_m2_per_bin"
+        )):
+            raise ValueError("choose one detector response, inline or response_npz")
+        return DetectorSpec.from_response_npz(
+            detector_id,
+            directory / spec["response_npz"],
+            energy_bin_edges_keV=spec.get("energy_bin_edges_keV"),
+            background_cps_per_bin=spec["background_cps_per_bin"],
+            dead_time_s=float(spec["dead_time_s"]),
+            front_local=spec.get("front_local"),
         )
+    if "front_local" in spec or "angular_area_m2_per_bin" in spec:
+        raise ValueError("a directional counter requires response_npz and front_local")
+    return DetectorSpec(
+        detector_id,
+        spec["energy_bin_edges_keV"],
+        spec["response_energy_keV"],
+        spec["effective_area_m2_per_bin"],
+        spec["background_cps_per_bin"],
+        float(spec["dead_time_s"]),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +120,26 @@ class DetectorLocation:
     prim_path: str
     detector_id: str
     position_m: FloatArray
+    front_world: FloatArray | None = None
+
+
+def _evaluation_fronts(
+    detector: DetectorSpec, positions: FloatArray, fronts_world: FloatArray | None
+) -> Sequence[FloatArray | None]:
+    """Virtual stations have identity transforms unless given explicit world axes."""
+    if not isinstance(detector, DirectionalDetectorSpec):
+        if fronts_world is not None:
+            raise ValueError("fronts_world requires a directional detector")
+        return [None] * len(positions)
+    if fronts_world is None:
+        return np.broadcast_to(detector.front_local, positions.shape)
+    fronts = np.asarray(fronts_world, dtype=float)
+    if fronts.shape != positions.shape:
+        raise ValueError("each virtual probe requires one front direction")
+    lengths = np.linalg.norm(fronts, axis=1)
+    if np.any(lengths == 0) or not np.isfinite(lengths).all():
+        raise ValueError("invalid front direction for a virtual probe")
+    return fronts / lengths[:, None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +151,10 @@ class MeasurementRecord:
     expected_rate_cps_per_bin: FloatArray
     counts_per_bin: IntArray
     buildup_model_name: str = "primary_only"
+    started_sim_s: float | None = None
+    completed_sim_s: float | None = None
+    integration_rule: str = "stationary_snapshot"
+    public_exposure: PublicExposure | None = None
 
     @property
     def expected_rate_cps(self) -> float:
@@ -163,6 +180,9 @@ class MeasurementRecord:
             "expected_rate_cps_per_bin": self.expected_rate_cps_per_bin.tolist(),
             "counts_per_bin": self.counts_per_bin.tolist(),
             "buildup_model_name": self.buildup_model_name,
+            "started_sim_s": self.started_sim_s,
+            "completed_sim_s": self.completed_sim_s,
+            "integration_rule": self.integration_rule,
         }
 
 
@@ -221,6 +241,85 @@ class RuntimePublicResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class PublicExposure:
+    """Time weights and per-Bq public kernels, with no inventory or expected counts."""
+
+    response: RuntimePublicResponse
+    start_s: float
+    end_s: float
+    durations_s: FloatArray
+    kernels: FloatArray
+
+
+class _ExposureSampler:
+    """Use the same quadrature as the counter, including a partially used last step."""
+
+    def __init__(self, paths: Sequence[str], start: float, end: float) -> None:
+        self.paths = paths
+        self.start = self.previous = start
+        self.end = end
+        self.kernels: list[FloatArray] = []
+        self.weights: list[float] = []
+        self.response: RuntimePublicResponse | None = None
+        self.pose: tuple | None = None
+
+    def sample(self, sim: IsaacRadiationSimulation, t: float, changed: bool) -> None:
+        # A rotation affects the final flight even when the detector
+        # position and every material mesh remain unchanged.
+        pose = (
+            # Another acquisition can already have synchronized the same
+            # tick. Its commit still invalidates our last unit response.
+            sim.transport.geometry_revision if isinstance(sim.transport, NativeStageTransport)
+            else None,
+            tuple(
+                (d.prim_path, d.detector_id, d.position_m.tobytes(),
+                 None if d.front_world is None else d.front_world.tobytes())
+                for d in sim.detectors if d.prim_path in self.paths
+            ),
+            tuple(
+                (s.prim_path, s.isotope_id, s.positions_m.tobytes(), s.element_indices.tobytes())
+                for s in (*sim.sources, *sim.point_hypotheses.values())
+                if not s.hidden_from_estimator
+            ),
+        )
+        old = len(self.weights) - 1
+        if changed or pose != self.pose:
+            current = sim.public_source_response(detector_paths=self.paths)
+            prior = self.response
+            if prior is not None and (
+                current.source_paths != prior.source_paths
+                or current.detector_paths != prior.detector_paths
+                or current.template_kinds != prior.template_kinds
+                or not np.array_equal(current.dead_time_s, prior.dead_time_s)
+                or not np.array_equal(current.background_rate_cps, prior.background_rate_cps)
+            ):
+                raise ValueError("public basis or electronics changed during the window")
+            if not self.kernels or not np.array_equal(
+                current.source_rate_cps_per_bq, self.kernels[-1]
+            ):
+                self.kernels.append(current.source_rate_cps_per_bq)
+                self.weights.append(0.0)
+            self.response, self.pose = current, pose
+        if old >= 0:
+            elapsed = min(t, self.end) - self.previous
+            right = 0.5 * elapsed**2 / (t - self.previous)
+            self.weights[old] += elapsed - right
+            self.weights[-1] += right
+        self.previous = t
+
+    def finish(self) -> PublicExposure:
+        if self.response is None or self.previous < self.end:
+            raise ValueError("public response did not span the observation window")
+        weights = np.asarray(self.weights)
+        kernels = np.stack(self.kernels)
+        mean = kernels[0] if len(weights) == 1 else np.average(kernels, axis=0, weights=weights)
+        return PublicExposure(
+            replace(self.response, source_rate_cps_per_bq=mean),
+            self.start, self.end, weights, kernels,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeConfiguration:
     materials: Mapping[str, tuple[FloatArray, FloatArray]]
     isotopes: Mapping[str, tuple[RuntimeLine, ...]]
@@ -229,9 +328,36 @@ class RuntimeConfiguration:
     minimum_distance_m: float
     seed: int
     buildup_model: PhotonBuildupModel = PrimaryOnlyPhotonModel()
+    direct_fit: bool = False
+
+    def __post_init__(self) -> None:
+        if self.direct_fit and (
+            not isinstance(self.buildup_model, MultipleScatterModel)
+            or self.buildup_model.uncollided_only
+        ):
+            raise ValueError("direct_fit needs a multiple_scatter detector")
+        if not isinstance(self.buildup_model, MultipleScatterModel) and any(
+            isinstance(d, DirectionalDetectorSpec) for d in self.detectors.values()
+        ):
+            raise ValueError("a directional detector needs uncollided or multiple_scatter")
+
+    @property
+    def photon_settings(self) -> dict[str, Any]:
+        if isinstance(self.buildup_model, MultipleScatterModel):
+            settings = self.buildup_model.settings
+            if self.direct_fit:
+                settings["public_transport"] = "uncollided"
+            return settings
+        return {"mode": self.buildup_model.model_name}
 
     @classmethod
-    def from_json(cls, path: str | Path) -> RuntimeConfiguration:
+    def from_json(
+        cls,
+        path: str | Path,
+        *,
+        photon_transport: str | None = None,
+        scatter_histories: int | None = None,
+    ) -> RuntimeConfiguration:
         config_path = Path(path).expanduser().resolve()
         payload = json.loads(config_path.read_text(encoding="utf-8"))
         if payload.get("schema_version") != 2:
@@ -251,35 +377,44 @@ class RuntimeConfiguration:
             for isotope_id, spec in payload["isotopes"].items()
         }
         detectors = {
-            detector_id: RuntimeDetector(
-                detector_id=detector_id,
-                energy_bin_edges_keV=np.asarray(spec["energy_bin_edges_keV"], dtype=np.float64),
-                response_energy_keV=np.asarray(spec["response_energy_keV"], dtype=np.float64),
-                effective_area_m2_per_bin=np.asarray(
-                    spec["effective_area_m2_per_bin"], dtype=np.float64
-                ),
-                background_cps_per_bin=np.asarray(spec["background_cps_per_bin"], dtype=np.float64),
-                dead_time_s=float(spec["dead_time_s"]),
-            )
+            detector_id: _runtime_detector(detector_id, spec, config_path.parent)
             for detector_id, spec in payload["detectors"].items()
         }
         measurement = payload["measurement"]
         buildup_payload = payload.get("photon_buildup")
         if not isinstance(buildup_payload, Mapping):
             raise ValueError("radiation runtime configuration requires photon_buildup")
-        mode = str(buildup_payload.get("mode", ""))
+        configured = str(buildup_payload.get("mode", ""))
+        mode = photon_transport if photon_transport is not None else configured
+        if scatter_histories is not None and mode != "multiple_scatter":
+            raise ValueError("scatter_histories requires multiple_scatter transport")
         if mode == "primary_only":
             buildup_model: PhotonBuildupModel = PrimaryOnlyPhotonModel()
+        elif mode in ("uncollided", "multiple_scatter"):
+            options = dict(buildup_payload) if mode == configured else {}
+            options.pop("mode", None)
+            if mode != configured and configured in ("uncollided", "multiple_scatter"):
+                for key in (
+                    "workers",
+                    "probe_radius_m",
+                    "world_bounds_m",
+                    "cache_mib",
+                    "density_g_cm3",
+                ):
+                    if key in buildup_payload:
+                        options[key] = buildup_payload[key]
+            if scatter_histories is not None:
+                options["histories"] = scatter_histories
+            try:
+                buildup_model = MultipleScatterModel(
+                    uncollided_only=mode == "uncollided", **options
+                )
+            except TypeError as exc:
+                raise ValueError(f"invalid {mode} configuration: {exc}") from exc
         elif mode == "reference_calibrated_optical_depth_buildup":
             data_path = Path(str(buildup_payload.get("data_path", "")))
             if not data_path.is_absolute():
                 data_path = (config_path.parent / data_path).resolve()
-            expected_file_sha256 = str(buildup_payload.get("file_sha256", ""))
-            if not expected_file_sha256:
-                raise ValueError("reference buildup configuration requires file_sha256")
-            actual_file_sha256 = hashlib.sha256(data_path.read_bytes()).hexdigest()
-            if actual_file_sha256 != expected_file_sha256:
-                raise ValueError("buildup data file SHA256 mismatch")
             required_status = (
                 None
                 if payload.get("physics_data_class") == "synthetic_validation_only"
@@ -316,20 +451,20 @@ class RuntimeConfiguration:
 class _GeometryRecord:
     prim_path: str
     geometry_id: int
-    local_vertices: FloatArray
-    local_triangles: IntArray
+    local_vertices: MeshVertices
+    local_triangles: MeshTriangles
     world_transform: FloatArray
     world_bounds: tuple[FloatArray, FloatArray]
-    material_signature: tuple[str, str, float, float]
+    material_signature: MaterialSignature
 
 
 @dataclass(frozen=True, slots=True)
 class _TransportDefinition:
     prim_path: str
-    local_vertices: FloatArray
-    local_triangles: IntArray
+    local_vertices: MeshVertices
+    local_triangles: MeshTriangles
     world_transform: FloatArray
-    material_signature: tuple[str, str, float, float]
+    material_signature: MaterialSignature
 
 
 @dataclass(slots=True)
@@ -337,6 +472,11 @@ class _CachedRayPaths:
     origins: FloatArray
     targets: FloatArray
     path_lengths: FloatArray
+    geometry_revision: int
+
+    @property
+    def nbytes(self) -> int:
+        return self.origins.nbytes + self.targets.nbytes + self.path_lengths.nbytes
 
 
 def _ensure_material_columns(paths: FloatArray, material_count: int) -> FloatArray:
@@ -358,15 +498,57 @@ def _ensure_material_columns(paths: FloatArray, material_count: int) -> FloatArr
 class NativeStageTransport:
     """Mirror attenuation geometry from USD into the native Embree scene."""
 
+    _ray_cache_budget_bytes = 128 * 1024**2
+    _ray_cache_entry_limit = 4096
+
+    _local_mesh_attributes = frozenset(
+        {
+            "points",
+            "faceVertexCounts",
+            "faceVertexIndices",
+            "orientation",
+            "holeIndices",
+            "rad:material:mode",  # solid and thin sheet handle USD holes differently
+            "size",
+            "radius",
+            "height",
+            "axis",
+            "rad:transport:radialSegments",
+            "rad:transport:polarSegments",
+        }
+    )
+
     def __init__(self, stage: Any, config: RuntimeConfiguration) -> None:
         native = importlib.import_module("_radcounter_embree")
         self._stage = stage
         self._config = config
+        self.streaming_runtime = LargeEnvironmentRuntime.discover(stage)
+        self._streaming_revision = (
+            0 if self.streaming_runtime is None else self.streaming_runtime.physics_revision
+        )
+        self._local_meshes: dict[str, tuple[MeshVertices, MeshTriangles]] = {}
+        self._material_signatures: dict[str, MaterialSignature] = {}
+        self._pending_geometry: set[str] = set()
+        self._under_transform: dict[str, list[Any]] = {}
+        self._rigid_prims: tuple[Any, ...] = ()
+        self._prim_index = RadiationPrimIndex(
+            stage,
+            on_change=partial(
+                self._invalidate_geometry_inputs,
+                self._local_meshes,
+                self._material_signatures,
+                self._pending_geometry,
+            ),
+        )
         self._material_ids = tuple(config.materials)
         self._material_index = {name: index for index, name in enumerate(self._material_ids)}
         self._scene = native.EmbreeTransportScene()
         self._geometry: dict[str, _GeometryRecord] = {}
-        self._ray_cache: dict[bytes, _CachedRayPaths] = {}
+        self._ray_cache: OrderedDict[bytes, _CachedRayPaths] = OrderedDict()
+        self._ray_cache_bytes = 0
+        self._geometry_revision = 0
+        self._ray_cache_changes: deque[list[tuple[FloatArray, FloatArray]]] = deque(maxlen=16)
+        self.latest_photon_edit: tuple[int, int, tuple] | None = None
         self._statistics = {
             "native_trace_calls": 0,
             "traced_rays": 0,
@@ -376,12 +558,37 @@ class NativeStageTransport:
         self._build()
 
     @property
+    def geometry_revision(self) -> int:
+        return self._geometry_revision
+
+    def photon_scene(self) -> tuple[Any, tuple[str, ...]]:
+        """A scattering path can visit tiles away from every direct ray."""
+        if self._scene is None:
+            raise RuntimeError("synchronize the scene after the failed geometry update")
+        stream = self.streaming_runtime
+        if stream is not None:
+            levels = stream.loaded_tiles
+            if (len(levels) != len(stream.index.tiles) or any(levels.values())
+                    or self._streaming_revision != stream.physics_revision):
+                raise ValueError("multiple scattering requires fully resident LOD0 geometry")
+        return self._scene, self._material_ids
+
+    @property
     def geometry_paths(self) -> tuple[str, ...]:
         return tuple(self._geometry)
 
     @property
     def statistics(self) -> Mapping[str, int]:
-        return dict(self._statistics)
+        return {
+            **self._statistics,
+            **(
+                {f"scatter_{k}": v for k, v in self._config.buildup_model.statistics.items()}
+                if isinstance(self._config.buildup_model, MultipleScatterModel)
+                else {}
+            ),
+            "ray_cache_entries": len(self._ray_cache),
+            "ray_cache_payload_bytes": self._ray_cache_bytes,
+        }
 
     @staticmethod
     def _attribute(prim: Any, name: str, default: object = None) -> object:
@@ -392,23 +599,40 @@ class NativeStageTransport:
         return default if value is None else value
 
     @staticmethod
-    def _world_transform(prim: Any) -> FloatArray:
-        from pxr import UsdGeom
-
-        matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(prim), dtype=np.float64)
-        transform = np.ascontiguousarray(matrix.T)
+    def _world_transform(
+        prim: Any, xform_cache: Any, previous: FloatArray | None = None
+    ) -> FloatArray:
+        matrix = np.asarray(xform_cache.GetLocalToWorldTransform(prim), dtype=np.float64)
+        transform = matrix.T
+        if previous is not None and np.array_equal(transform, previous):
+            return previous
         if transform.shape != (4, 4) or not np.all(np.isfinite(transform)):
             raise ValueError(f"invalid world transform for {prim.GetPath()}")
+        if np.max(np.abs(transform[3] - [0.0, 0.0, 0.0, 1.0])) > 1.0e-12:
+            raise ValueError(f"world transform must be affine for {prim.GetPath()}")
         determinant = float(np.linalg.det(transform[:3, :3]))
         if abs(determinant) <= 1.0e-15:
             raise ValueError(f"singular world transform for {prim.GetPath()}")
-        return transform
+        return np.ascontiguousarray(transform)
 
     @staticmethod
-    def _world_bounds(vertices: FloatArray, transform: FloatArray) -> tuple[FloatArray, FloatArray]:
-        homogeneous = np.column_stack((vertices, np.ones(len(vertices), dtype=np.float64)))
-        world = (transform @ homogeneous.T).T[:, :3]
-        return world.min(axis=0), world.max(axis=0)
+    def _world_bounds(
+        vertices: MeshVertices, transform: FloatArray
+    ) -> tuple[FloatArray, FloatArray]:
+        # Enclose the transformed local box used by the grazing-aperture
+        # test, including its empty corners on nonrectangular CAD parts.
+        # Discard a cached quadrature whenever that test could change.
+        lo = vertices.min(axis=0).astype(float)
+        hi = vertices.max(axis=0).astype(float)
+        linear, offset = transform[:3, :3], transform[:3, 3]
+        center = linear @ ((lo + hi) * 0.5) + offset
+        extent = np.abs(linear) @ ((hi - lo) * 0.5)
+        # Embree builds instances in single precision. Bound the rounding
+        # against each transform contribution, including near cancellation.
+        local_extent = np.maximum(-lo, hi)
+        scale = np.abs(linear) @ local_extent + np.abs(offset)
+        padding = _NATIVE_ROUNDOFF * np.maximum(1.0, scale)
+        return center - extent - padding, center + extent + padding
 
     @staticmethod
     def _union_bounds(
@@ -417,30 +641,25 @@ class NativeStageTransport:
     ) -> tuple[FloatArray, FloatArray]:
         return np.minimum(first[0], second[0]), np.maximum(first[1], second[1])
 
-    @staticmethod
-    def _segments_intersect_bounds(
-        origins: FloatArray,
-        targets: FloatArray,
-        bounds: tuple[FloatArray, FloatArray],
-    ) -> NDArray[np.bool_]:
-        direction = targets - origins
-        lower, upper = bounds
-        entry = np.zeros(len(origins), dtype=np.float64)
-        exit_ = np.ones(len(origins), dtype=np.float64)
-        valid = np.ones(len(origins), dtype=np.bool_)
-        for axis in range(3):
-            parallel = np.abs(direction[:, axis]) < 1.0e-14
-            valid &= ~(
-                parallel & ((origins[:, axis] < lower[axis]) | (origins[:, axis] > upper[axis]))
+    @classmethod
+    def _photon_edit_bounds(
+        cls, paths: list[str], boxes: list[tuple[FloatArray, FloatArray]]
+    ) -> tuple[tuple[FloatArray, FloatArray], ...]:
+        """Keep the old and new volumes of a multipart load in one envelope.
+
+        A larger rejection region may cost a retrace but can never validate
+        a new flight. Preserve separate bounds for unrelated top-level prims.
+        """
+        if len(boxes) < 2:
+            return tuple(boxes)
+        groups: dict[str, tuple[FloatArray, FloatArray]] = {}
+        for path, bounds in zip(paths, boxes, strict=True):
+            parent = path.rpartition("/")[0]
+            name = parent if parent and parent != "/World" else path
+            groups[name] = (
+                cls._union_bounds(groups[name], bounds) if name in groups else bounds
             )
-            nonparallel = ~parallel
-            inverse = np.zeros(len(origins), dtype=np.float64)
-            inverse[nonparallel] = 1.0 / direction[nonparallel, axis]
-            first = (lower[axis] - origins[:, axis]) * inverse
-            second = (upper[axis] - origins[:, axis]) * inverse
-            entry = np.maximum(entry, np.where(nonparallel, np.minimum(first, second), 0.0))
-            exit_ = np.minimum(exit_, np.where(nonparallel, np.maximum(first, second), 1.0))
-        return valid & (exit_ >= entry)
+        return tuple(groups.values())
 
     @staticmethod
     def _triangulate_mesh(prim: Any) -> tuple[FloatArray, IntArray]:
@@ -462,15 +681,33 @@ class NativeStageTransport:
             raise ValueError(f"USD mesh {prim.GetPath()} face counts and indices disagree")
         if np.any(indices < 0) or np.any(indices >= len(vertices)):
             raise ValueError(f"USD mesh {prim.GetPath()} has an out-of-range face index")
-        triangles: list[tuple[int, int, int]] = []
-        offset = 0
-        for count in counts:
-            face = indices[offset : offset + int(count)]
-            triangles.extend(
-                (int(face[0]), int(face[i]), int(face[i + 1])) for i in range(1, len(face) - 1)
-            )
-            offset += int(count)
-        triangle_array = np.asarray(triangles, dtype=np.int64)
+        holes = mesh.GetHoleIndicesAttr().Get()
+        if holes is not None and len(holes):
+            excluded = np.asarray(holes, dtype=np.int64)
+            if np.any(excluded < 0) or np.any(excluded >= len(counts)):
+                raise ValueError(f"USD mesh {prim.GetPath()} has an invalid hole index")
+            keep = np.ones(len(counts), dtype=bool)
+            keep[excluded] = False
+            if not keep.any():
+                raise ValueError(f"USD mesh {prim.GetPath()} has no non-hole faces")
+            indices, counts = indices[np.repeat(keep, counts)], counts[keep]
+        if np.all(counts == 3):
+            triangle_array = indices.reshape((-1, 3))
+        else:
+            triangles: list[tuple[int, int, int]] = []
+            offset = 0
+            for count in counts:
+                face = indices[offset : offset + int(count)]
+                triangles.extend(
+                    (int(face[0]), int(face[i]), int(face[i + 1])) for i in range(1, len(face) - 1)
+                )
+                offset += int(count)
+            triangle_array = np.asarray(triangles, dtype=np.int64)
+        orientation = mesh.GetOrientationAttr().Get()
+        if orientation == UsdGeom.Tokens.leftHanded:
+            triangle_array = triangle_array[:, (0, 2, 1)]
+        elif orientation != UsdGeom.Tokens.rightHanded:
+            raise ValueError(f"USD mesh {prim.GetPath()} has invalid orientation {orientation!r}")
         points = vertices[triangle_array]
         doubled_area = np.linalg.norm(
             np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1
@@ -636,9 +873,49 @@ class NativeStageTransport:
             f"{prim.GetTypeName()!r}; convert it to Mesh, Cube, Sphere, or Cylinder"
         )
 
-    def _definition(self, prim: Any) -> _TransportDefinition | None:
+    @classmethod
+    def _invalidate_geometry_inputs(
+        cls,
+        local_meshes: dict[str, tuple[MeshVertices, MeshTriangles]],
+        material_signatures: dict[str, MaterialSignature],
+        pending: set[str],
+        notice: Any,
+    ) -> None:
+        """Discard only the authored inputs affected by a USD edit."""
+
+        for path in (*notice.GetResyncedPaths(), *notice.GetChangedInfoOnlyPaths()):
+            if path.IsPropertyPath():
+                if path.name.startswith("xformOp"):
+                    pending.add(str(path.GetPrimPath()))
+                if path.name in cls._local_mesh_attributes:
+                    # Point clouds and tool overlays can change every frame
+                    # without touching any tagged attenuation mesh.
+                    edited = str(path.GetPrimPath())
+                    if local_meshes.pop(edited, None) is not None:
+                        pending.add(edited)
+                if path.name.startswith("rad:material:") or path.name == "rad:stream:lod":
+                    material_signatures.pop(str(path.GetPrimPath()), None)
+                    pending.add("/")
+            elif path.IsAbsoluteRootPath():
+                pending.add("/")
+                local_meshes.clear()
+                material_signatures.clear()
+                return
+            elif path.IsPrimPath():
+                pending.add("/")
+                prim_path = str(path)
+                prefix = f"{prim_path}/"
+                for inputs in (local_meshes, material_signatures):
+                    for candidate in tuple(inputs):
+                        if candidate == prim_path or candidate.startswith(prefix):
+                            del inputs[candidate]
+
+    def _read_material_signature(self, prim: Any) -> MaterialSignature | None:
+        """Validate the authored material contract for one geometry prim."""
         from pxr import UsdGeom
 
+        if int(self._attribute(prim, "rad:stream:lod", 0)) > 0:
+            return None
         material_attribute = prim.GetAttribute("rad:material:id")
         if not material_attribute or not material_attribute.HasAuthoredValueOpinion():
             return None
@@ -674,10 +951,6 @@ class NativeStageTransport:
                     f"material container {prim.GetPath()} has no tagged geometry descendant"
                 )
             return None
-        vertices, triangles = self._mesh_for_prim(prim)
-        transform = self._world_transform(prim)
-        if float(np.linalg.det(transform[:3, :3])) < 0.0:
-            triangles = np.ascontiguousarray(triangles[:, (0, 2, 1)])
         mode = str(self._attribute(prim, "rad:material:mode", "solid"))
         thickness = float(self._attribute(prim, "rad:material:thicknessM", 0.0))
         grazing_floor = float(self._attribute(prim, "rad:material:minGrazingCosine", 0.05))
@@ -689,13 +962,46 @@ class NativeStageTransport:
             raise ValueError(
                 f"prim {prim.GetPath()} requires minGrazingCosine in the interval (0, 1]"
             )
-        return _TransportDefinition(
-            str(prim.GetPath()),
-            np.ascontiguousarray(vertices),
-            np.ascontiguousarray(triangles),
-            transform,
-            (material_id, mode, thickness, grazing_floor),
+        return material_id, mode, thickness, grazing_floor
+
+    def _definition(self, prim: Any, xform_cache: Any) -> _TransportDefinition | None:
+        from pxr import UsdGeom
+
+        prim_path = str(prim.GetPath())
+        signature = self._material_signatures.get(prim_path)
+        if signature is None:
+            signature = self._read_material_signature(prim)
+            if signature is None:
+                return None
+            if self._prim_index.observes_changes:
+                self._material_signatures[prim_path] = signature
+        mesh = self._local_meshes.get(prim_path)
+        if mesh is None:
+            if signature[1] == "solid" and prim.IsA(UsdGeom.Mesh):
+                holes = UsdGeom.Mesh(prim).GetHoleIndicesAttr().Get()
+                if holes is not None and len(holes):
+                    raise ValueError(
+                        f"solid {prim_path} has USD hole faces; mesh the aperture as a closed solid"
+                    )
+            vertices, triangles = self._mesh_for_prim(prim)
+            if prim.IsA(UsdGeom.Mesh):
+                # USD points are float32. Keep their original precision and the
+                # native index width instead of retaining a second wide copy.
+                mesh = (
+                    np.ascontiguousarray(vertices, dtype=np.float32),
+                    np.ascontiguousarray(triangles, dtype=np.uint32),
+                )
+            else:
+                mesh = (np.ascontiguousarray(vertices), np.ascontiguousarray(triangles))
+            if self._prim_index.observes_changes:
+                self._local_meshes[prim_path] = mesh
+        previous = self._geometry.get(prim_path)
+        # The native inverse-transpose normal map handles affine placement,
+        # including reflected instances, without rewriting the local winding.
+        transform = self._world_transform(
+            prim, xform_cache, None if previous is None else previous.world_transform
         )
+        return _TransportDefinition(prim_path, *mesh, transform, signature)
 
     def _add_definition(self, definition: _TransportDefinition) -> None:
         material_id, mode, thickness, grazing_floor = definition.material_signature
@@ -718,30 +1024,102 @@ class NativeStageTransport:
             definition.material_signature,
         )
 
+    def _motion_index(self, prims: tuple[Any, ...]) -> None:
+        """Poll simulated bodies even if the physics runtime suppresses USD notices."""
+        from pxr import UsdPhysics
+
+        self._under_transform.clear()
+        moving = []
+        for prim in prims:
+            parent = prim
+            while parent and not parent.IsPseudoRoot():
+                if parent.HasAPI(UsdPhysics.RigidBodyAPI):
+                    moving.append(prim)
+                    break
+                self._under_transform.setdefault(str(parent.GetPath()), []).append(prim)
+                parent = parent.GetParent()
+        self._rigid_prims = tuple(moving)
+
+    def _definitions(self, *, full: bool = True) -> dict[str, _TransportDefinition]:
+        from pxr import UsdGeom
+
+        if full:
+            prims = self._prim_index.prims("geometry")
+            if self._prim_index.observes_changes:
+                self._motion_index(prims)
+        else:
+            # Camera and detector transforms do not invalidate static CAD.
+            # An ancestor xform edit affects all tagged descendants.
+            touched = dict.fromkeys(self._rigid_prims)
+            for path in self._pending_geometry:
+                touched.update(dict.fromkeys(self._under_transform.get(path, ())))
+            prims = tuple(touched)
+        if not prims:
+            return {}
+        xform_cache = UsdGeom.XformCache()
+        return {
+            definition.prim_path: definition
+            for prim in prims
+            if (definition := self._definition(prim, xform_cache)) is not None
+        }
+
     def _build(self) -> None:
-        definitions = tuple(
-            definition
-            for prim in self._stage.Traverse()
-            if (definition := self._definition(prim)) is not None
-        )
-        for definition in definitions:
+        for definition in self._definitions().values():
             self._add_definition(definition)
         self._scene.commit()
 
     def synchronize_transforms(self) -> tuple[str, ...]:
+        rebuilding = self._scene is None
+        full = (
+            rebuilding
+            or not self._prim_index.observes_changes
+            or "/" in self._pending_geometry
+            or (
+                self.streaming_runtime is not None
+                and self._streaming_revision != self.streaming_runtime.physics_revision
+            )
+        )
+        # Complete USD validation before touching Embree. A corrected input
+        # can still use the last committed scene if validation alone failed.
+        definitions = self._definitions(full=full)
+        try:
+            if rebuilding:
+                # A failed native edit may have touched several instances.
+                # A fresh scene also separates all old collision caches.
+                previous = tuple(self._geometry)
+                self._geometry.clear()
+                self._scene = importlib.import_module("_radcounter_embree").EmbreeTransportScene()
+                for definition in definitions.values():
+                    self._add_definition(definition)
+                self._scene.commit()
+                if self.streaming_runtime is not None:
+                    self._streaming_revision = self.streaming_runtime.physics_revision
+                self._pending_geometry.clear()
+                self._geometry_revision += 1
+                return tuple(dict.fromkeys((*previous, *self._geometry)))
+            return self._synchronize_geometry(definitions, full)
+        except Exception:
+            self._scene = None
+            self.latest_photon_edit = None
+            self._ray_cache_changes.clear()
+            self._ray_cache.clear()
+            self._ray_cache_bytes = 0
+            raise
+
+    def _synchronize_geometry(
+        self, definitions: dict[str, _TransportDefinition], full: bool
+    ) -> tuple[str, ...]:
         changed: list[str] = []
         changed_bounds: list[tuple[FloatArray, FloatArray]] = []
-        definitions = {
-            definition.prim_path: definition
-            for prim in self._stage.Traverse()
-            if (definition := self._definition(prim)) is not None
-        }
-        for path, record in tuple(self._geometry.items()):
-            if path not in definitions:
-                self._scene.remove_geometry(record.geometry_id)
-                changed_bounds.append(record.world_bounds)
-                del self._geometry[path]
-                changed.append(path)
+        if full:
+            for path, record in tuple(self._geometry.items()):
+                if path not in definitions:
+                    self._scene.remove_geometry(record.geometry_id)
+                    changed_bounds.append(record.world_bounds)
+                    del self._geometry[path]
+                    self._local_meshes.pop(path, None)
+                    self._material_signatures.pop(path, None)
+                    changed.append(path)
         for path, definition in definitions.items():
             record = self._geometry.get(path)
             if record is None:
@@ -749,7 +1127,11 @@ class NativeStageTransport:
                 changed.append(path)
                 changed_bounds.append(self._geometry[path].world_bounds)
                 continue
-            geometry_changed = (
+            mesh_reloaded = (
+                definition.local_vertices is not record.local_vertices
+                or definition.local_triangles is not record.local_triangles
+            )
+            geometry_changed = mesh_reloaded and (
                 definition.local_vertices.shape != record.local_vertices.shape
                 or definition.local_triangles.shape != record.local_triangles.shape
                 or not np.allclose(
@@ -767,58 +1149,126 @@ class NativeStageTransport:
                 )
                 changed.append(path)
                 continue
+            if mesh_reloaded and self._prim_index.observes_changes:
+                self._local_meshes[path] = (record.local_vertices, record.local_triangles)
             transform = definition.world_transform
-            if not np.allclose(transform, record.world_transform, rtol=0.0, atol=1.0e-10):
+            if transform is not record.world_transform and not np.allclose(
+                transform, record.world_transform, rtol=0.0, atol=1.0e-10
+            ):
                 old_bounds = record.world_bounds
                 self._scene.update_instance_transform(record.geometry_id, transform)
                 record.world_transform = transform
                 record.world_bounds = self._world_bounds(record.local_vertices, transform)
                 changed_bounds.append(self._union_bounds(old_bounds, record.world_bounds))
                 changed.append(path)
+        streaming_runtime = self.streaming_runtime
         if changed:
+            previous_revision = self._scene.revision
             self._scene.commit()
-            self._patch_cached_rays(changed_bounds)
+            self._geometry_revision += 1
+            self.latest_photon_edit = None
+            if streaming_runtime is None:
+                self._ray_cache_changes.append(changed_bounds)
+                self.latest_photon_edit = (
+                    previous_revision,
+                    self._scene.revision,
+                    self._photon_edit_bounds(changed, changed_bounds),
+                )
+            else:
+                self._ray_cache.clear()
+                self._ray_cache_bytes = 0
+        if streaming_runtime is not None:
+            self._streaming_revision = streaming_runtime.physics_revision
+        self._pending_geometry.clear()
         return tuple(changed)
 
     @staticmethod
     def _cache_key(origins: FloatArray, targets: FloatArray) -> bytes:
         digest = hashlib.blake2b(digest_size=20)
         digest.update(np.asarray(origins.shape, dtype=np.int64).tobytes())
-        digest.update(np.ascontiguousarray(origins, dtype=np.float64).tobytes())
-        digest.update(np.ascontiguousarray(targets, dtype=np.float64).tobytes())
+        digest.update(origins)
+        digest.update(targets)
         return digest.digest()
 
     def _trace_paths(self, origins: FloatArray, targets: FloatArray) -> FloatArray:
         self._statistics["native_trace_calls"] += 1
         self._statistics["traced_rays"] += len(origins)
-        return np.asarray(self._scene.trace_path_lengths(origins, targets), dtype=np.float64)
+        paths = np.asarray(self._scene.trace_path_lengths(origins, targets), dtype=np.float64)
+        if paths.ndim == 1:
+            paths = paths.reshape(len(origins), -1)
+        return _ensure_material_columns(paths, len(self._material_ids))
 
-    def _patch_cached_rays(self, changed_bounds: Sequence[tuple[FloatArray, FloatArray]]) -> None:
-        for cached in self._ray_cache.values():
+    def _refresh_cached_rays(self, cached: _CachedRayPaths) -> None:
+        """Revalidate only requested rays, retracing when older bounds were dropped."""
+
+        pending = self._geometry_revision - cached.geometry_revision
+        if pending == 0:
+            return
+        if pending > len(self._ray_cache_changes):
+            cached.path_lengths[:] = self._trace_paths(cached.origins, cached.targets)
+        else:
+            # Native rays round the origin, unit direction and intersection
+            # parameter to float32. Adjacent parallel rays that round onto a
+            # boundary must also invalidate when that boundary moves.
+            scale_m = max(
+                cached.origins.max(initial=1.0),
+                -cached.origins.min(initial=0.0),
+                cached.targets.max(initial=1.0),
+                -cached.targets.min(initial=0.0),
+            )
+            padding_m = _NATIVE_ROUNDOFF * scale_m
             affected = np.zeros(len(cached.origins), dtype=np.bool_)
-            for bounds in changed_bounds:
-                affected |= self._segments_intersect_bounds(cached.origins, cached.targets, bounds)
+            for changed_bounds in tuple(self._ray_cache_changes)[-pending:]:
+                for lower, upper in changed_bounds:
+                    affected[
+                        segment_indices_in_bounds(
+                            cached.origins, cached.targets, lower - padding_m, upper + padding_m
+                        )
+                    ] = True
             if np.any(affected):
                 cached.path_lengths[affected] = self._trace_paths(
                     cached.origins[affected], cached.targets[affected]
                 )
                 self._statistics["selectively_patched_rays"] += int(np.count_nonzero(affected))
+        cached.geometry_revision = self._geometry_revision
 
     def path_lengths(self, origins: FloatArray, targets: FloatArray) -> FloatArray:
+        if self._scene is None:
+            raise RuntimeError("synchronize the scene after the failed geometry update")
         origins = np.ascontiguousarray(origins, dtype=np.float64)
         targets = np.ascontiguousarray(targets, dtype=np.float64)
+        if origins.ndim != 2 or origins.shape[1] != 3 or targets.shape != origins.shape:
+            raise ValueError("ray origins and targets must have equal shape (R, 3)")
+        runtime = self.streaming_runtime
+        if runtime is None:
+            return self._cached_path_lengths(origins, targets)
+        with RadiationTileLease(runtime, origins, targets):
+            if self._streaming_revision != runtime.physics_revision:
+                self.synchronize_transforms()
+            return self._cached_path_lengths(origins, targets)
+
+    def _cached_path_lengths(self, origins: FloatArray, targets: FloatArray) -> FloatArray:
         key = self._cache_key(origins, targets)
         cached = self._ray_cache.get(key)
         if cached is not None:
+            self._refresh_cached_rays(cached)
+            self._ray_cache.move_to_end(key)
             self._statistics["cache_hits"] += 1
             return cached.path_lengths
         paths = self._trace_paths(origins, targets)
-        if paths.ndim == 1:
-            paths = paths.reshape(len(origins), -1)
-        paths = _ensure_material_columns(paths, len(self._material_ids))
-        self._ray_cache[key] = _CachedRayPaths(origins.copy(), targets.copy(), paths)
-        while len(self._ray_cache) > 4096:
-            self._ray_cache.pop(next(iter(self._ray_cache)))
+        size = origins.nbytes + targets.nbytes + paths.nbytes
+        if size > self._ray_cache_budget_bytes:
+            return paths
+        while (
+            self._ray_cache_bytes + size > self._ray_cache_budget_bytes
+            or len(self._ray_cache) >= self._ray_cache_entry_limit
+        ):
+            _, evicted = self._ray_cache.popitem(last=False)
+            self._ray_cache_bytes -= evicted.nbytes
+        self._ray_cache[key] = _CachedRayPaths(
+            origins.copy(), targets.copy(), paths, self._geometry_revision
+        )
+        self._ray_cache_bytes += size
         return paths
 
     def trace_path_lengths(self, origins: FloatArray, targets: FloatArray) -> PathLengthBatch:
@@ -834,7 +1284,9 @@ class NativeStageTransport:
     def transmission(
         self, origins: FloatArray, targets: FloatArray, energies_keV: FloatArray
     ) -> FloatArray:
-        paths = self.path_lengths(origins, targets)
+        return self.transmission_from_paths(self.path_lengths(origins, targets), energies_keV)
+
+    def transmission_from_paths(self, paths: FloatArray, energies_keV: FloatArray) -> FloatArray:
         attenuation = np.empty((len(self._material_ids), len(energies_keV)), dtype=np.float64)
         for material_index, material_id in enumerate(self._material_ids):
             grid_energy, grid_mu = self._config.materials[material_id]
@@ -897,8 +1349,19 @@ class IsaacRadiationSimulation:
                 NativeStageTransport(stage, configuration) if require_native else VacuumTransport()
             )
         self.transport = transport
+        self._prim_index = (
+            transport._prim_index
+            if isinstance(transport, NativeStageTransport) and transport._stage is stage
+            else RadiationPrimIndex(stage)
+        )
         self.sources: tuple[RuntimeSource, ...] = ()
+        # Explicit public hypotheses live outside the emitter list. A fitted
+        # nuisance component can neither generate counts nor be manipulated.
+        self.point_hypotheses: dict[str, RuntimeSource] = {}
+        self._candidate_panels: dict[str, tuple[str, str]] = {}
         self.detectors: tuple[DetectorLocation, ...] = ()
+        self._response_ids: dict[str, tuple[bytes, object, str]] = {}
+        self._surface_maps: dict[str, tuple[tuple, SurfaceActivityMap]] = {}
         self.refresh_scene_state()
 
     @classmethod
@@ -908,10 +1371,13 @@ class IsaacRadiationSimulation:
         config_path: str | Path,
         *,
         require_native: bool = True,
+        photon_transport: str | None = None,
+        scatter_histories: int | None = None,
     ) -> IsaacRadiationSimulation:
-        return cls(
-            stage, RuntimeConfiguration.from_json(config_path), require_native=require_native
+        configuration = RuntimeConfiguration.from_json(
+            config_path, photon_transport=photon_transport, scatter_histories=scatter_histories
         )
+        return cls(stage, configuration, require_native=require_native)
 
     @staticmethod
     def _attribute(prim: Any, name: str, default: object = None) -> object:
@@ -931,16 +1397,27 @@ class IsaacRadiationSimulation:
         return np.asarray(value, dtype=np.float64)
 
     @staticmethod
-    def _world_mesh(prim: Any) -> tuple[FloatArray, IntArray]:
+    def _world_points(prim: Any, points: FloatArray) -> FloatArray:
         from pxr import Gf, UsdGeom
 
-        vertices, triangles = NativeStageTransport._triangulate_mesh(prim)
         matrix = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
-        world = np.asarray(
-            [matrix.Transform(Gf.Vec3d(*map(float, point))) for point in vertices],
+        # Gf applies the transform on the right of a row vector. Refresh the
+        # current parent transform on every tick, also for attached sources.
+        rows = np.asarray(matrix, dtype=np.float64)
+        if np.array_equal(rows[:, 3], (0, 0, 0, 1)):
+            return points @ rows[:3, :3] + rows[3, :3]
+        return np.asarray(
+            [matrix.Transform(Gf.Vec3d(*map(float, point))) for point in points],
             dtype=np.float64,
         )
-        return world, triangles
+
+    @classmethod
+    def _world_mesh(cls, prim: Any) -> tuple[FloatArray, IntArray]:
+        from radcounter.isaac.usd.registry import require_face_indexed_surface
+
+        require_face_indexed_surface(prim)
+        vertices, triangles = NativeStageTransport._triangulate_mesh(prim)
+        return cls._world_points(prim, vertices), triangles
 
     def _source_rng(self, prim_path: str) -> np.random.Generator:
         digest = hashlib.blake2b(prim_path.encode("utf-8"), digest_size=8).digest()
@@ -954,6 +1431,24 @@ class IsaacRadiationSimulation:
             raise ValueError("activity-map sources require a file-backed USD root layer")
         return Path(real_path).resolve().parent
 
+    def _surface_map(self, prim: Any) -> SurfaceActivityMap:
+        """Reuse validated data until an edit or atomic sidecar replacement."""
+        name = str(prim.GetPath())
+        uri = str(self._attribute(prim, "rad:source:activityMapUri", ""))
+        base = self._activity_base_directory()
+        path = resolve_asset_uri(uri, base)
+        info = path.stat()
+        version = (
+            path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            self._attribute(prim, "rad:source:activityRevision", 0),
+        )
+        cached = self._surface_maps.get(name)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        data = SurfaceActivityMap.load(uri, base_directory=base)
+        self._surface_maps[name] = version, data
+        return data
+
     def _read_surface_source(
         self,
         prim: Any,
@@ -962,15 +1457,7 @@ class IsaacRadiationSimulation:
         detector_positions_m: FloatArray,
     ) -> RuntimeSource:
         vertices, triangles = self._world_mesh(prim)
-        uri = str(self._attribute(prim, "rad:source:activityMapUri", ""))
-        digest = str(self._attribute(prim, "rad:source:activityMapSha256", ""))
-        if not digest:
-            raise ValueError(f"surface source {prim.GetPath()} requires activityMapSha256")
-        activity_map = SurfaceActivityMap.load(
-            uri,
-            base_directory=self._activity_base_directory(),
-            expected_sha256=digest,
-        )
+        activity_map = self._surface_map(prim)
         expected_triangles = np.arange(len(triangles), dtype=np.int64)
         if not np.array_equal(np.sort(activity_map.triangle_indices), expected_triangles):
             raise ValueError(
@@ -995,7 +1482,7 @@ class IsaacRadiationSimulation:
                 detector_positions_m if len(detector_positions_m) else None
             ),
             maximum_samples_per_triangle=maximum_samples,
-            rng=self._source_rng(str(prim.GetPath())),
+            rng=self._source_rng(str(prim.GetPath())) if mode != "centroid" else None,
         )
         element_indices = activity_map.triangle_indices[sampled.triangle_index]
         return RuntimeSource(
@@ -1023,7 +1510,7 @@ class IsaacRadiationSimulation:
         return values
 
     def _read_volume_source(self, prim: Any, isotope_id: str, hidden: bool) -> RuntimeSource:
-        from pxr import Gf, UsdGeom
+        from pxr import UsdGeom
 
         distribution = str(self._attribute(prim, "rad:source:volumeDistribution", ""))
         if distribution not in {"uniform", "voxel_map"}:
@@ -1103,10 +1590,7 @@ class IsaacRadiationSimulation:
                     "USD primitive"
                 )
             count = len(local)
-        transform = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
-        positions = np.asarray(
-            [transform.Transform(Gf.Vec3d(*point)) for point in local], dtype=np.float64
-        )
+        positions = self._world_points(prim, local)
         return RuntimeSource(
             prim_path=str(prim.GetPath()),
             isotope_id=isotope_id,
@@ -1140,7 +1624,7 @@ class IsaacRadiationSimulation:
     def refresh_scene_state(self) -> None:
         sources: list[RuntimeSource] = []
         detectors: list[DetectorLocation] = []
-        for prim in self.stage.Traverse():
+        for prim in self._prim_index.prims("detectors"):
             role = str(self._attribute(prim, "rad:role", ""))
             detector_id = str(self._attribute(prim, "rad:detector:id", ""))
             if role in {"detector", "detector_station"} and detector_id:
@@ -1149,13 +1633,29 @@ class IsaacRadiationSimulation:
                         f"detector prim {prim.GetPath()} references unconfigured detector "
                         f"{detector_id!r}"
                     )
+                detector = self.configuration.detectors[detector_id]
+                front = None
+                if isinstance(detector, DirectionalDetectorSpec):
+                    from pxr import UsdGeom
+
+                    # Gf uses row vectors. Apply the entire parent transform,
+                    # excluding translation, to the declared outward axis.
+                    pose = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(prim))
+                    position = pose[3, :3].copy()
+                    front = detector.front_local @ pose[:3, :3]
+                    length = np.linalg.norm(front)
+                    if not (0 < length < np.inf):
+                        raise ValueError(f"invalid detector orientation at {prim.GetPath()}")
+                    front /= length
+                else:
+                    position = self._world_position(prim)
                 detectors.append(
-                    DetectorLocation(str(prim.GetPath()), detector_id, self._world_position(prim))
+                    DetectorLocation(str(prim.GetPath()), detector_id, position, front)
                 )
         detector_positions = np.asarray(
             [detector.position_m for detector in detectors], dtype=np.float64
         ).reshape(len(detectors), 3)
-        for prim in self.stage.Traverse():
+        for prim in self._prim_index.prims("sources"):
             source_type = str(self._attribute(prim, "rad:source:type", ""))
             role = str(self._attribute(prim, "rad:role", ""))
             if not source_type:
@@ -1197,12 +1697,118 @@ class IsaacRadiationSimulation:
                 sources.append(self._read_volume_source(prim, isotope_id, hidden))
         self.sources = tuple(sources)
         self.detectors = tuple(detectors)
+        if self._surface_maps:
+            active = {s.prim_path for s in sources if s.source_type == "surface"}
+            for name in self._surface_maps.keys() - active:
+                del self._surface_maps[name]
 
     @property
     def belief_source_paths(self) -> tuple[str, ...]:
         return tuple(
             source.prim_path for source in self.sources if not source.hidden_from_estimator
+        ) + tuple(self.point_hypotheses)
+
+    def add_point_hypothesis(
+        self, name: str, position_m: Sequence[float], isotope_id: str
+    ) -> None:
+        """Fit an unknown strength at an independently supplied, fixed site.
+
+        Only the one-Bq response enters the likelihood. The site is a public
+        model component, separate from USD sources and intervention targets.
+        """
+        path = f"/Candidates/{name}"
+        if not name.isidentifier() or isotope_id not in self.configuration.isotopes:
+            raise ValueError("a candidate needs a simple name and a configured isotope")
+        if path in self.point_hypotheses or self.stage.GetPrimAtPath(path):
+            raise ValueError("candidate name already in use")
+        self.point_hypotheses[path] = self._unit_point(path, position_m, isotope_id)
+
+    @staticmethod
+    def _unit_point(path: str, position_m: Sequence[float], isotope_id: str) -> RuntimeSource:
+        return RuntimeSource(
+            path,
+            isotope_id,
+            "point",
+            np.array([position_m], dtype=float),
+            np.array([1.0]),
+            np.array([-1]),
+            False,
         )
+
+    def public_point_rate(
+        self, position_m: Sequence[float], isotope_id: str, location: DetectorLocation
+    ) -> float:
+        """Forecast cps/Bq before electronics without registering a new source."""
+        point = self._unit_point("/Candidates/Forecast", position_m, isotope_id)
+        ((_, direct, total),) = self._linear_rates(point, point.activity_bq, (location,))
+        return float(np.sum(direct if self.configuration.direct_fit else total))
+
+    def _panel_midpoint(self, panels: tuple[str, str]) -> FloatArray:
+        """Use two observable housing parts, independent of any emitter."""
+        from pxr import UsdGeom
+
+        prims = [self.stage.GetPrimAtPath(path) for path in panels]
+        if panels[0] == panels[1] or any(
+            not prim
+            or not prim.IsActive()
+            or not prim.IsA(UsdGeom.Cube)
+            or not prim.HasAttribute("rad:material:id")
+            or prim.HasAttribute("rad:source:type")
+            for prim in prims
+        ):
+            raise ValueError("candidate requires two distinct housing panels")
+        return np.mean([self._world_position(p) for p in prims], axis=0)
+
+    def add_carrier_hypothesis(
+        self, name: str, panel_a: str, panel_b: str, isotope_id: str
+    ) -> None:
+        """Track a possible contribution at the center of a visible case."""
+        panels = (panel_a, panel_b)
+        self.add_point_hypothesis(name, self._panel_midpoint(panels), isotope_id)
+        self._candidate_panels[f"/Candidates/{name}"] = panels
+
+    def _linear_rates(
+        self,
+        source: RuntimeSource,
+        activity_bq: FloatArray,
+        locations: Sequence[DetectorLocation],
+    ) -> Iterator[tuple[int, FloatArray, FloatArray]]:
+        """Score identical receiver types in a batch, before electronics."""
+        model = self.configuration.buildup_model
+        if not isinstance(model, MultipleScatterModel):
+            for i, location in enumerate(locations):
+                detector = self.configuration.detectors[location.detector_id]
+                direct, total = self._linear_source_spectra(source, activity_bq, location, detector)
+                yield i, direct, total
+            return
+        if (activity_bq.shape != source.activity_bq.shape or np.any(activity_bq < 0.0)
+                or not np.isfinite(activity_bq).all()):
+            raise ValueError("source template activity must match source samples")
+        groups: dict[str, list[int]] = {}
+        for i, location in enumerate(locations):
+            groups.setdefault(location.detector_id, []).append(i)
+        lines = self.configuration.isotopes[source.isotope_id]
+        for detector_id, indices in groups.items():
+            detector = self.configuration.detectors[detector_id]
+            fronts = None
+            if isinstance(detector, DirectionalDetectorSpec):
+                fronts = np.asarray([locations[i].front_world for i in indices], dtype=float)
+            primary, total = model.kernel(
+                self.transport,
+                source.positions_m,
+                np.asarray([locations[i].position_m for i in indices]),
+                [line.energy_keV for line in lines],
+                [line.yield_per_decay for line in lines],
+                detector,
+                self.configuration.minimum_distance_m,
+                fronts_world=fronts,
+            )
+            yield from zip(
+                indices,
+                np.einsum("s,sdb->db", activity_bq, primary),
+                np.einsum("s,sdb->db", activity_bq, total),
+                strict=True,
+            )
 
     def _linear_source_spectra(
         self,
@@ -1226,8 +1832,12 @@ class IsaacRadiationSimulation:
             np.linalg.norm(displacement, axis=1),
             self.configuration.minimum_distance_m,
         )
-        transmission = self.transport.transmission(source.positions_m, targets, energies)
-        paths = self.transport.trace_path_lengths(source.positions_m, targets)
+        if isinstance(self.transport, NativeStageTransport):
+            paths = self.transport.trace_path_lengths(source.positions_m, targets)
+            transmission = self.transport.transmission_from_paths(paths.lengths_m, energies)
+        else:
+            transmission = self.transport.transmission(source.positions_m, targets, energies)
+            paths = self.transport.trace_path_lengths(source.positions_m, targets)
         buildup = self.configuration.buildup_model.factors(paths, energies)
         if buildup.shape != transmission.shape:
             raise ValueError("runtime buildup and transport dimensions do not match")
@@ -1300,9 +1910,18 @@ class IsaacRadiationSimulation:
         """Evaluate public one-becquerel source templates in the mutable scene."""
 
         requested_sources = set(self.belief_source_paths if source_paths is None else source_paths)
+        for path, panels in self._candidate_panels.items():
+            if path in requested_sources:
+                self.point_hypotheses[path] = replace(
+                    self.point_hypotheses[path],
+                    positions_m=self._panel_midpoint(panels)[None, :],
+                )
         selected_sources = [
-            source for source in self.sources if source.prim_path in requested_sources
+            source for source in (*self.sources, *self.point_hypotheses.values())
+            if source.prim_path in requested_sources
         ]
+        if len(selected_sources) != len({s.prim_path for s in selected_sources}):
+            raise ValueError("point hypothesis collides with a scene source")
         if {source.prim_path for source in selected_sources} != requested_sources:
             raise ValueError("one or more public response source paths are unavailable")
         if any(source.hidden_from_estimator for source in selected_sources):
@@ -1328,14 +1947,14 @@ class IsaacRadiationSimulation:
             detector = self.configuration.detectors[location.detector_id]
             background[detector_index] = float(np.sum(detector.background_cps_per_bin))
             dead_time[detector_index] = detector.dead_time_s
-            for source_index, source in enumerate(selected_sources):
-                _, corrected = self._linear_source_spectra(
-                    source,
-                    templates[source_index][0],
-                    location,
-                    detector,
-                )
-                response[detector_index, source_index] = float(np.sum(corrected))
+        for source_index, source in enumerate(selected_sources):
+            for detector_index, primary, corrected in self._linear_rates(
+                source, templates[source_index][0], selected_detectors
+            ):
+                # Keep the real count generator and electronic response intact.
+                # Only the per-Bq columns used for public inference change.
+                value = primary if self.configuration.direct_fit else corrected
+                response[detector_index, source_index] = float(np.sum(value))
         return RuntimePublicResponse(
             detector_paths=tuple(location.prim_path for location in selected_detectors),
             source_paths=tuple(source.prim_path for source in selected_sources),
@@ -1368,22 +1987,21 @@ class IsaacRadiationSimulation:
             for source in self.sources
             if source_filter is None or source.prim_path in source_filter
         ]
+        locations = [
+            loc for loc in self.detectors
+            if detector_filter is None or loc.prim_path in detector_filter
+        ]
+        rates = [
+            np.zeros((2, self.configuration.detectors[loc.detector_id].energy_bin_count))
+            for loc in locations
+        ]
+        for source in selected_sources:
+            for i, primary, total in self._linear_rates(source, source.activity_bq, locations):
+                rates[i][0] += primary
+                rates[i][1] += total
         spectra: dict[str, RuntimeSpectrumPrediction] = {}
-        for location in self.detectors:
-            if detector_filter is not None and location.prim_path not in detector_filter:
-                continue
+        for location, (primary_rate, corrected_source_rate) in zip(locations, rates, strict=True):
             detector = self.configuration.detectors[location.detector_id]
-            primary_rate = np.zeros(detector.energy_bin_count, dtype=np.float64)
-            corrected_source_rate = np.zeros_like(primary_rate)
-            for source in selected_sources:
-                primary, corrected = self._linear_source_spectra(
-                    source,
-                    source.activity_bq,
-                    location,
-                    detector,
-                )
-                primary_rate += primary
-                corrected_source_rate += corrected
             background = detector.background_cps_per_bin.copy()
             total_rate = corrected_source_rate + background
             live_fraction = 1.0
@@ -1439,10 +2057,29 @@ class IsaacRadiationSimulation:
         duration_s: float | None = None,
         detector_paths: Sequence[str] | None = None,
         source_paths: Sequence[str] | None = None,
+        advance_physics: Callable[[], None] | None = None,
+        simulation_time_s: Callable[[], float] | None = None,
+        sample_period_s: float = 0.1,
+        commit_callbacks: Sequence[Callable[[], object]] = (),
+        capture_public_response: bool | None = None,
     ) -> tuple[MeasurementRecord, ...]:
         duration = self.configuration.duration_s if duration_s is None else float(duration_s)
         if duration <= 0:
             raise ValueError("duration_s must be positive")
+        if advance_physics is not None or simulation_time_s is not None:
+            if advance_physics is None or simulation_time_s is None:
+                raise ValueError("live measurement requires both a physics step and clock")
+            if source_paths is not None:
+                raise ValueError("live public measurements cannot select simulator-only sources")
+            return self._measure_live(
+                duration,
+                detector_paths=detector_paths,
+                advance_physics=advance_physics,
+                simulation_time_s=simulation_time_s,
+                sample_period_s=sample_period_s,
+                commit_callbacks=commit_callbacks,
+                capture_public_response=capture_public_response,
+            )
         spectra = self.expected_spectra(detector_paths=detector_paths, source_paths=source_paths)
         by_path = {detector.prim_path: detector for detector in self.detectors}
         return tuple(
@@ -1460,18 +2097,180 @@ class IsaacRadiationSimulation:
             for path, rate in spectra.items()
         )
 
-    def dose_proxy_map(
-        self, positions_m: FloatArray, detector_id: str = "gamma-counter"
-    ) -> FloatArray:
-        if detector_id not in self.configuration.detectors:
-            raise KeyError(f"unknown detector ID: {detector_id!r}")
+    def _measure_live(
+        self,
+        duration_s: float,
+        *,
+        detector_paths: Sequence[str] | None,
+        advance_physics: Callable[[], None],
+        simulation_time_s: Callable[[], float],
+        sample_period_s: float,
+        commit_callbacks: Sequence[Callable[[], object]],
+        capture_public_response: bool | None,
+    ) -> tuple[MeasurementRecord, ...]:
+        """Advance physical time and observe rates throughout one acquisition."""
+
+        from radcounter.isaac.runtime.acquisition import IsaacTimeResolvedAcquisition
+
+        sequence = getattr(self, "_live_measurement_sequence", 0)
+        self._live_measurement_sequence = sequence + 1
+        acquisition = IsaacTimeResolvedAcquisition(
+            self,
+            integration_time_s=duration_s,
+            maximum_sample_interval_s=min(sample_period_s, duration_s),
+            seed=int(self.rng.integers(0, np.iinfo(np.int64).max)),
+            detector_paths=detector_paths,
+            commit_callbacks=commit_callbacks,
+            measurement_prefix=f"live-{sequence}",
+        )
+        current = float(simulation_time_s())
+        deadline = current + duration_s
+        if capture_public_response is None:
+            capture_public_response = any(
+                getattr(d, "front_world", None) is not None for d in self.detectors
+            )
+        exposure = (
+            _ExposureSampler(acquisition.detector_paths, current, deadline)
+            if capture_public_response and self.belief_source_paths else None
+        )
+
+        def observe() -> None:
+            n = len(acquisition.rate_samples)
+            acquisition.sample(current, force=current >= deadline)
+            if exposure is not None and len(acquisition.rate_samples) != n:
+                moved = bool(acquisition.rate_samples[-1]["changed_geometry_paths"])
+                exposure.sample(self, current, moved)
+
+        observe()
+        while current < deadline:
+            advance_physics()
+            updated = float(simulation_time_s())
+            if not math.isfinite(updated) or updated <= current:
+                raise RuntimeError("physical clock did not advance during measurement")
+            current = updated
+            observe()
+        acquisition.finish(current)
+        public = exposure.finish() if exposure is not None else None
+        by_path = {location.prim_path: location for location in self.detectors}
+        windows = [row for row in acquisition.evaluation_windows if row["complete"]]
+        if len(windows) != len(acquisition.detector_paths):
+            raise RuntimeError("live measurement did not finish exactly one window per detector")
+        return tuple(
+            MeasurementRecord(
+                detector_path=str(row["detector_id"]),
+                detector_id=by_path[str(row["detector_id"])].detector_id,
+                duration_s=float(row["duration_s"]),
+                energy_bin_edges_keV=np.asarray(row["energy_bin_edges_keV"], dtype=np.float64),
+                expected_rate_cps_per_bin=(
+                    np.asarray(row["expected_counts_by_component"]["total"], dtype=np.float64)
+                    / float(row["duration_s"])
+                ),
+                counts_per_bin=np.asarray(row["counts_per_bin"], dtype=np.int64),
+                buildup_model_name=self.configuration.buildup_model.model_name,
+                started_sim_s=float(row["timestamp_sim_s"]),
+                completed_sim_s=float(row["completed_sim_s"]),
+                integration_rule="piecewise_linear_rate",
+                public_exposure=public,
+            )
+            for row in windows
+        )
+
+    def fixed_response_snapshot(
+        self, positions_world_m: FloatArray, detector_id: str = "gamma-counter",
+        *, fronts_world: FloatArray | None = None,
+    ) -> Any:
+        """Evaluate one immutable pose set for offline countermeasure comparison."""
+
+        from radcounter.core.experiments.effectiveness import FixedResponseSnapshot
+
+        positions = np.asarray(positions_world_m, dtype=np.float64)
+        if positions.ndim != 2 or positions.shape[1:] != (3,) or not len(positions):
+            raise ValueError("fixed evaluation positions require nonempty shape (N, 3)")
+        if not np.all(np.isfinite(positions)):
+            raise ValueError("fixed evaluation positions must be finite")
+        detector = self.configuration.detectors[detector_id]
+        response_values = {
+            "detector_id": detector_id,
+            "energy_bin_edges_keV": detector.energy_bin_edges_keV.tolist(),
+            "response_energy_keV": detector.response_energy_keV.tolist(),
+            "effective_area_m2_per_bin": detector.effective_area_m2_per_bin.tolist(),
+            "background_cps_per_bin": detector.background_cps_per_bin.tolist(),
+            "dead_time_s": detector.dead_time_s,
+        }
+        model = self.configuration.buildup_model
+        if isinstance(model, MultipleScatterModel):
+            # A fixed comparison must use the same energy transport and probe.
+            response_values["transport"] = {
+                "name": model.model_name,
+                "probe_radius_m": model.probe_radius_m,
+                "world_bounds_m": model.world_bounds_m,
+            }
+            if model.local_bremsstrahlung:
+                response_values["transport"]["local_bremsstrahlung"] = True
+            if model.density_g_cm3 is not None:
+                response_values["transport"]["density_g_cm3"] = model.settings["density_g_cm3"]
+        fronts = _evaluation_fronts(detector, positions, fronts_world)
+        table = None
+        if isinstance(detector, DirectionalDetectorSpec):
+            if fronts_world is None:
+                response_values["front_world"] = detector.front_local.tolist()
+            else:
+                response_values["fronts_world"] = np.asarray(fronts).tolist()
+            table = detector.angular_area_m2_per_bin
+        # Keep the published response ID for isotropic detectors. Include
+        # all angular slices once per fixed layout, even when two tables have
+        # identical front responses. The table is immutable after loading.
+        description = json.dumps(response_values, sort_keys=True).encode()
+        cached = self._response_ids.get(detector_id)
+        if cached is None or cached[0] != description or cached[1] is not table:
+            key = hashlib.sha256(description)
+            if table is not None:
+                key.update(table)
+            cached = (description, table, key.hexdigest())
+            self._response_ids[detector_id] = cached
+        digest = cached[2]
         original = self.detectors
         try:
             self.detectors = tuple(
                 DetectorLocation(
-                    f"/DoseMap/{index}", detector_id, np.asarray(position, dtype=np.float64)
+                    f"/Evaluation/Fixed/{index}", detector_id, position.copy(), fronts[index]
                 )
-                for index, position in enumerate(np.asarray(positions_m, dtype=np.float64))
+                for index, position in enumerate(positions)
+            )
+            responses = self.expected_spectrum_components()
+            values = list(responses.values())
+            return FixedResponseSnapshot(
+                positions_world_m=positions,
+                primary_cps=np.asarray([np.sum(value.primary_cps_per_bin) for value in values]),
+                source_cps=np.asarray(
+                    [np.sum(value.corrected_source_cps_per_bin) for value in values]
+                ),
+                background_cps=np.asarray(
+                    [np.sum(value.background_cps_per_bin) for value in values]
+                ),
+                total_cps=np.asarray([np.sum(value.total_cps_per_bin) for value in values]),
+                detector_response_id=digest,
+            )
+        finally:
+            self.detectors = original
+
+    def dose_proxy_map(
+        self, positions_m: FloatArray, detector_id: str = "gamma-counter",
+        *, fronts_world: FloatArray | None = None,
+    ) -> FloatArray:
+        if detector_id not in self.configuration.detectors:
+            raise KeyError(f"unknown detector ID: {detector_id!r}")
+        positions = np.asarray(positions_m, dtype=np.float64)
+        if positions.ndim != 2 or positions.shape[1:] != (3,) or not np.isfinite(positions).all():
+            raise ValueError("map positions require finite shape (N, 3)")
+        fronts = _evaluation_fronts(
+            self.configuration.detectors[detector_id], positions, fronts_world
+        )
+        original = self.detectors
+        try:
+            self.detectors = tuple(
+                DetectorLocation(f"/DoseMap/{index}", detector_id, position, fronts[index])
+                for index, position in enumerate(positions)
             )
             predictions = self.expected_spectrum_components()
             return np.asarray(
@@ -1484,5 +2283,13 @@ class IsaacRadiationSimulation:
             self.detectors = original
 
 
-def measurement_payload(records: Sequence[MeasurementRecord]) -> dict[str, object]:
-    return {"measurements": [record.as_dict() for record in records]}
+def measurement_payload(
+    records: Sequence[MeasurementRecord], *, evaluation: bool = False
+) -> dict[str, object]:
+    """Expose simulated expectations only when the evaluator explicitly requests them."""
+    rows = [record.as_dict() for record in records]
+    if not evaluation:
+        for row in rows:
+            row.pop("expected_rate_cps", None)
+            row.pop("expected_rate_cps_per_bin", None)
+    return {"measurements": rows}

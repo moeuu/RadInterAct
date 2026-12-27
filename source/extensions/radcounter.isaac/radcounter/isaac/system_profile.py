@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import numpy as np
 
 from radcounter.core.environment import EnvironmentImportPipeline
+from radcounter.core.environment.streaming import LargeEnvironmentBuilder
 from radcounter.core.system_profiles import ResolvedSystemSelection
 
 from .robot import (
@@ -22,6 +23,7 @@ from .robot import (
     spawn_reference_robot,
 )
 from .usd import EnvironmentUsdWriter
+from .usd.large_environment import LargeEnvironmentUsdWriter
 
 
 @dataclass(frozen=True)
@@ -53,11 +55,52 @@ def prepare_environment_stage(selection: ResolvedSystemSelection) -> tuple[Path,
         selection.environment_config,
         base_directory=selection.environment_descriptor_path.parent,
     )
-    stage_path = EnvironmentUsdWriter().write(
-        result.scene,
-        result.output_directory / "environment.usda",
-    )
+    streaming = selection.environment_config.streaming
+    if not streaming.enabled:
+        stage_path = EnvironmentUsdWriter().write_import(result)
+    else:
+        stage_path = result.output_directory / "environment.usda"
+        if result.scene.native_stage_uri is not None:
+            source = Path(result.scene.native_stage_uri)
+        else:
+            directory = result.output_directory / "streaming"
+            source = directory / "site.usda"
+            if not source.is_file():
+                index = LargeEnvironmentBuilder().build(result.scene, streaming, directory)
+                LargeEnvironmentUsdWriter().write(index, source)
+        _compose_streaming_root(source, stage_path)
     return stage_path, result.manifest_path
+
+
+def _compose_streaming_root(source: Path, target: Path) -> None:
+    """Keep a pre-tiled USD site intact while authoring the selected system over it."""
+    from pxr import Sdf, Usd, UsdGeom
+
+    stage = Usd.Stage.Open(str(source), load=Usd.Stage.LoadNone)
+    environment = stage.GetPrimAtPath("/World/Environment") if stage else None
+    if not environment or not environment.GetAttribute("rad:stream:enabled").Get():
+        raise ValueError(
+            "A USD site with streaming enabled must be a prepared streaming root. "
+            "Use LargeEnvironmentUsdWriter with a normalized mesh index."
+        )
+    if UsdGeom.GetStageMetersPerUnit(stage) != 1.0 or (
+        UsdGeom.GetStageUpAxis(stage) != UsdGeom.Tokens.z
+    ):
+        raise ValueError("A streaming root must use metre units and Z up.")
+    wrapper = Usd.Stage.CreateInMemory(load=Usd.Stage.LoadNone)
+    layer = wrapper.GetRootLayer()
+    layer.subLayerPaths = [str(source)]
+    wrapper.SetDefaultPrim(wrapper.GetPrimAtPath("/World"))
+    UsdGeom.SetStageMetersPerUnit(wrapper, 1.0)
+    UsdGeom.SetStageUpAxis(wrapper, UsdGeom.Tokens.z)
+    opened = Sdf.Layer.Find(str(target))
+    if opened is not None:
+        opened.TransferContent(layer)
+        saved = opened.Save()
+    else:
+        saved = layer.Export(str(target))
+    if not saved:
+        raise RuntimeError(f"Could not write the generated environment stage: {target}")
 
 
 def compose_selected_system(

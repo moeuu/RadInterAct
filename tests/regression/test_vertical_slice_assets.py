@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import hashlib
+import csv
 import json
 from pathlib import Path
 
@@ -18,17 +18,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_vertical_slice_activity_map_and_config_remain_self_consistent() -> None:
     activity_path = ROOT / "assets/contaminated_objects/floor_activity.npz"
-    stage = (ROOT / "assets/environments/radcounter_vertical_slice.usda").read_text(
-        encoding="utf-8"
-    )
+    stage_path = ROOT / "assets/environments/radcounter_vertical_slice.usda"
+    stage = stage_path.read_text(encoding="utf-8")
     config = json.loads(
         (ROOT / "configs/scenarios/vertical_slice.runtime.json").read_text(encoding="utf-8")
     )
-    digest = hashlib.sha256(activity_path.read_bytes()).hexdigest()
-    treatment_path = ROOT / "configs/decontamination/concrete_surface.synthetic.yaml"
-    treatment_digest = hashlib.sha256(treatment_path.read_bytes()).hexdigest()
-    assert digest in stage
-    assert treatment_digest in stage
+    activity_uri = "../contaminated_objects/floor_activity.npz"
+    treatment_uri = "../../configs/decontamination/concrete_surface.synthetic.yaml"
+    assert (stage_path.parent / activity_uri).resolve() == activity_path
+    assert (stage_path.parent / treatment_uri).is_file()
+    assert f'rad:source:activityMapUri = "{activity_uri}"' in stage
+    assert f'rad:decon:activityMapUri = "{activity_uri}"' in stage
+    assert f'rad:decon:treatmentModelUri = "{treatment_uri}"' in stage
     assert config["schema_version"] == 2
     assert config["physics_data_class"] == "synthetic_validation_only"
     assert config["photon_buildup"] == {"mode": "primary_only"}
@@ -46,7 +47,6 @@ def test_vertical_slice_activity_map_and_config_remain_self_consistent() -> None
     assert "rad:source:activeFaceCount = 994" in stage
     assert 'rad:source:geometry = "irregular_masked_triangle_activity_map"' in stage
     assert 'rad:decon:substrateMaterialId = "concrete"' in stage
-    assert "rad:decon:treatmentModelUri" in stage
     assert "rad:decon:efficiencyMean" not in stage
     assert "rad:decon:rateConstantSInv" not in stage
     assert "int[] faceVertexCounts = [3, 3]" not in stage
@@ -78,7 +78,7 @@ def test_vertical_slice_activity_map_and_config_remain_self_consistent() -> None
     assert all(role in stage for role in required_roles)
 
 
-def test_experiment_bundle_is_atomic_and_checksums_inputs(tmp_path: Path) -> None:
+def test_experiment_bundle_atomically_records_run_and_inputs(tmp_path: Path) -> None:
     stage = tmp_path / "scene.usda"
     config = tmp_path / "scenario.json"
     stage.write_text("#usda 1.0\n", encoding="utf-8")
@@ -103,9 +103,19 @@ def test_experiment_bundle_is_atomic_and_checksums_inputs(tmp_path: Path) -> Non
     manifest = json.loads((summary.parent / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["case_count"] == 1
     assert manifest["evidence_class"] == "analytic_validation"
-    assert manifest["stage"]["sha256"] == hashlib.sha256(stage.read_bytes()).hexdigest()
-    assert manifest["summary_sha256"] == hashlib.sha256(summary.read_bytes()).hexdigest()
-    assert not tuple(summary.parent.glob(".*.tmp"))
+    assert manifest["run_id"] == "run-1"
+    assert manifest["stage"]["path"] == str(stage)
+    assert manifest["configuration"]["path"] == str(config)
+    with summary.open(newline="", encoding="utf-8") as stream:
+        assert list(csv.DictReader(stream)) == [
+            {
+                "case_id": "seed-00000",
+                "seed": "0",
+                "parameter:pose_error_m": "0.02",
+                "residual_cps": "1.5",
+            }
+        ]
+    assert not tuple(summary.parent.rglob(".*.tmp"))
 
 
 def test_experiment_bundle_rejects_mixed_evidence_classes(tmp_path: Path) -> None:

@@ -112,15 +112,15 @@ def _generator(stage: _Stage, simulation: _Simulation) -> IsaacActionCandidateGe
     generator.simulation = simulation
     generator.config = SceneCandidateConfig(shield_line_fractions=(0.35, 0.65))
     generator.probe = SimpleNamespace(
+        countermeasure_base_position=lambda: np.array([-1.24, 0.03, 0.0]),
         world_position=lambda value: (
             np.asarray((0.0, 0.0, 0.6), dtype=np.float64)
             if isinstance(value, str)
             else np.asarray((0.0, 0.0, 0.0), dtype=np.float64)
         )
     )
-    generator._public_source_samples = lambda belief: (  # type: ignore[method-assign]
-        np.asarray(((0.0, 0.0, 0.5),), dtype=np.float64),
-        np.asarray((1.0,), dtype=np.float64),
+    generator._shield_focus_position = lambda belief: np.asarray(  # type: ignore[method-assign]
+        (0.0, 0.0, 0.5), dtype=np.float64
     )
     generator._task_position = lambda: np.asarray(  # type: ignore[method-assign]
         (10.0, 0.0, 0.5), dtype=np.float64
@@ -139,11 +139,28 @@ def _generator(stage: _Stage, simulation: _Simulation) -> IsaacActionCandidateGe
     )
     generator._facts = lambda **kwargs: FeasibilityFacts()  # type: ignore[method-assign]
     generator._route = lambda *args, **kwargs: []  # type: ignore[method-assign]
-    generator._shield_reduction = lambda shield: 0.1  # type: ignore[method-assign]
+    generator._shield_reduction = lambda shield, belief: 0.1  # type: ignore[method-assign]
     generator._candidate = (  # type: ignore[method-assign]
         lambda action, belief, facts, **kwargs: SimpleNamespace(action=action, feasibility=facts)
     )
     return generator
+
+
+def test_shield_approach_starts_at_the_chassis_and_transport_at_pickup() -> None:
+    generator = _generator(_Stage(_ShieldPrim()), _Simulation())
+    calls = []
+
+    def route(start, target, path, *, carrying=False):
+        calls.append((start, target, carrying))
+        return [target.tolist()]
+
+    generator._route = route
+    generator._shield_candidates(None)
+    assert len(calls) == 4
+    for first, second in zip(calls[::2], calls[1::2], strict=True):
+        assert not first[2] and second[2]
+        np.testing.assert_array_equal(first[0], [-1.24, 0.03, 0.0])
+        np.testing.assert_array_equal(second[0], first[1])
 
 
 def test_successful_shield_deployment_transitions_stable_candidates_to_move() -> None:

@@ -18,6 +18,19 @@ The simulator deliberately does not instantiate or choose a source-estimation
 algorithm. Applications inject the estimator, residual diagnosis, and belief updater.
 This keeps simulator Truth inaccessible to estimator and planner APIs.
 
+Interactive operation has no work or cumulative measurement deadline.
+A duration still determines each counting window. An unlimited remaining
+time appears as `null` in the interface record. Explicit experimental time
+budgets still apply to the corresponding comparison runs. The new rolling
+robot comparisons retain the four observations without a work deadline.
+
+In the portable scripted workflow a public point candidate follows the
+midpoint of two opposite housing panels. Its unknown strength comes solely
+from instrument readings. The estimator uses the panels even if the case is
+empty. A known case or bay center is a location assumption. The count
+comparison with portable equipment uses the stationary bay only. Neither
+background candidate can generate events or be selected for treatment.
+
 ## Scene-derived candidate generation
 
 `IsaacActionCandidateGenerator` scans live `rad:*` USD metadata and creates:
@@ -91,16 +104,47 @@ uv run --project "$RADCOUNTER_ISAAC_ROOT" --locked python \
   --output artifacts/fukushima-decontamination-video
 ```
 
-The 24-second edit balances whole-building/work-area overhead views and interior
-contact views. Blue and orange routes, contribution-weighted source-to-H100
-paths, and a persistent whole-building locator keep the operation readable from
-above. HUD labels remain fixed while only numeric values update every 0.5 s.
+The 24-second edit opens and closes on the original whole-building overview
+camera. In those two bookends the imported CAD environment keeps its authored
+pink, dark, and metallic material colors through temporary color-matched
+transparent materials;
+cyan/orange voxel boxes track the two real robot bounds, so
+their positions can be read through the building. Only the robot bounds are
+voxelized: the environment is not converted to voxels, and no local wall-voxel
+proxy is authored. Because the CAD contains many nested transparent surfaces,
+the robot boxes use a screen-preserving, display-only X-ray projection in the
+whole-building shots so they cannot be hidden by depth ordering. Their projected
+screen position still comes from each robot's real world-space bounds. Between
+the bookends the edit uses H100 detail, moving overhead, interior contact, and
+post-treatment surface-verification views. The robot boxes are display-only
+annotations and never replace CAD collision, transport, the visible irregular
+activity mesh, or treatment contact geometry. Blue and orange routes appear only
+in moving overhead views. The former lower-right locator inset and the
+source-to-H100 line geometry are not composited into the video because they
+obscured the close treatment view; transport still integrates every live face.
+Camera-mode changes receive six rendered settling steps before capture to avoid
+RTX history from the outgoing view. A large `H100 COUNT RATE ... cps` readout is
+kept at the upper right and updates every 0.5 s.
 
-The imported CAD remains present in transport and collision. During action
-shots, its single outer structure mesh receives a translucent render-only
-material so the lower work face is visible. An invisible CAD-aligned support
-collider bridges one-sided lower-shell triangles for the free wheeled robot; it
-does not replace the 995 imported CAD transport geometries. The output
-`result.json` audits collision preservation, both articulated motions, contact
-counts, activity balance, detector-distance preservation, the overview/interior
-ratio, and the CC BY 4.0 upstream provenance.
+The imported CAD remains present in transport and collision. During overhead
+bookend shots, the environment's original material bindings and color inputs
+remain intact beneath temporary per-material transparent overrides. The
+overrides copy each source material's color, metal, and roughness instead of
+binding one replacement color across the building. During moving overhead
+shots, the outer structure mesh is a faint context shell behind the robot boxes;
+interior shots use a stronger translucent render-only shell. An invisible
+CAD-aligned support collider bridges one-sided
+lower-shell triangles for the free wheeled robot; it does not replace the 995
+imported CAD transport geometries. The output `result.json` audits collision
+preservation, environment-transparency isolation, robot-box isolation from
+physics, the detailed H100
+visual, both articulated motions, contact counts, activity balance,
+detector-distance preservation, the overhead/interior ratio, and the CC BY 4.0
+upstream provenance.
+
+The wall source itself is the same visible, collidable, activity-bearing
+irregular mesh used by contact and H100 transport. Two complete passes each
+distribute four seconds of physical dwell across the six-lane raster. Each face then fades in
+color and opacity from its own residual activity, using the documented nonlinear
+display mapping, followed by a dedicated close verification shot. No proxy or
+independent cleaning animation is used.

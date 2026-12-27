@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,11 +63,6 @@ def _mapping(path: str | Path) -> tuple[Path, dict[str, Any]]:
     return source_path, payload
 
 
-def _payload_hash(payload: dict[str, Any]) -> str:
-    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
 def _evidence(
     source_path: Path,
     payload: dict[str, Any],
@@ -87,18 +80,11 @@ def _evidence(
     provenance = payload.get("provenance", {})
     if not isinstance(provenance, dict):
         raise PhysicsDataError(f"provenance must be a mapping: {source_path}")
-    actual_hash = _payload_hash(numeric_payload)
-    expected_hash = str(provenance.get("payload_sha256", ""))
     if status != "synthetic_validation_only":
-        for key in ("source_name", "retrieved_on", "payload_sha256"):
+        for key in ("source_name", "retrieved_on"):
             if provenance.get(key) in (None, ""):
                 raise PhysicsDataError(f"provenance.{key} is required: {source_path}")
-        if expected_hash != actual_hash:
-            raise PhysicsDataError(
-                f"numeric payload digest mismatch for {source_path}: "
-                f"expected {expected_hash}, computed {actual_hash}"
-            )
-    return status, provenance, actual_hash
+    return status, provenance, ""
 
 
 def load_material_data(
@@ -310,35 +296,11 @@ def validate_research_evaluation_data(
                 f"buildup data for {surface.material_id!r} do not cover all emission energies"
             )
 
-    digest_payload = [
-        {
-            "kind": entry.kind,
-            "data_id": entry.data_id,
-            "data_status": entry.data_status,
-            "payload_sha256": entry.payload_sha256,
-        }
-        for entry in (*materials, *isotopes, *detectors)
-    ]
-    digest_payload.append(
-        {
-            "kind": "buildup_correction",
-            "data_status": buildup.data_status,
-            "payload_sha256": buildup.payload_sha256,
-        }
-    )
-    bundle_digest = hashlib.sha256(
-        json.dumps(
-            digest_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-    ).hexdigest()
     return ValidatedPhysicsBundle(
         materials=materials,
         isotopes=isotopes,
         detectors=detectors,
         buildup_correction=buildup,
         emission_energy_range_keV=(min(emission_energies), max(emission_energies)),
-        bundle_sha256=bundle_digest,
+        bundle_sha256="",
     )

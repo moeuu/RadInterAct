@@ -12,6 +12,42 @@ FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
 
 
+def segment_indices_in_bounds(
+    origins: FloatArray,
+    targets: FloatArray,
+    lower: FloatArray,
+    upper: FloatArray,
+) -> IntArray:
+    """Find finite segments that touch a closed box, in the original row order."""
+    possible = np.ones(len(origins), dtype=np.bool_)
+    for axis in range(3):
+        first, last = origins[:, axis], targets[:, axis]
+        possible &= ~(
+            ((first < lower[axis]) & (last < lower[axis]))
+            | ((first > upper[axis]) & (last > upper[axis]))
+        )
+    candidates = np.flatnonzero(possible)
+    if not len(candidates):
+        return candidates
+
+    # The endpoint test handles parallel axes and eliminates many rays before
+    # the slab divisions. Bound the remaining parameter range to the segment.
+    if len(candidates) != len(origins):
+        origins, targets = origins[candidates], targets[candidates]
+    entry = np.zeros(len(candidates), dtype=np.float64)
+    exit_ = np.ones(len(candidates), dtype=np.float64)
+    for axis in range(3):
+        origin = origins[:, axis]
+        direction = targets[:, axis] - origin
+        moving = direction != 0.0
+        direction[~moving] = 1.0
+        first = (lower[axis] - origin) / direction
+        last = (upper[axis] - origin) / direction
+        np.maximum(entry, np.minimum(first, last), out=entry, where=moving)
+        np.minimum(exit_, np.maximum(first, last), out=exit_, where=moving)
+    return candidates[entry <= exit_]
+
+
 @dataclass(frozen=True)
 class AxisAlignedBounds:
     minimum_m: FloatArray
@@ -109,30 +145,9 @@ class SelectiveRayResponseCache:
         """Return finite segments intersecting an expanded AABB using slab tests."""
 
         expanded = bounds.expanded(padding_m)
-        direction = self.targets_m - self.origins_m
-        t_enter = np.zeros(len(direction), dtype=np.float64)
-        t_exit = np.ones(len(direction), dtype=np.float64)
-        intersects = np.ones(len(direction), dtype=np.bool_)
-        epsilon = np.finfo(np.float64).eps * 32.0
-        for axis in range(3):
-            origin = self.origins_m[:, axis]
-            delta = direction[:, axis]
-            parallel = np.abs(delta) <= epsilon
-            intersects &= ~(
-                parallel
-                & ((origin < expanded.minimum_m[axis]) | (origin > expanded.maximum_m[axis]))
-            )
-            nonparallel = ~parallel
-            inverse = np.zeros_like(delta)
-            inverse[nonparallel] = 1.0 / delta[nonparallel]
-            first = (expanded.minimum_m[axis] - origin) * inverse
-            second = (expanded.maximum_m[axis] - origin) * inverse
-            near = np.minimum(first, second)
-            far = np.maximum(first, second)
-            t_enter[nonparallel] = np.maximum(t_enter[nonparallel], near[nonparallel])
-            t_exit[nonparallel] = np.minimum(t_exit[nonparallel], far[nonparallel])
-        intersects &= t_exit >= t_enter
-        return np.flatnonzero(intersects).astype(np.int64)
+        return segment_indices_in_bounds(
+            self.origins_m, self.targets_m, expanded.minimum_m, expanded.maximum_m
+        )
 
     def patch_bounds(
         self,

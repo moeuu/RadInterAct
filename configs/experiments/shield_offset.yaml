@@ -1,0 +1,5 @@
+scenario_id: shield_offset
+data_status: assumed_stress_test_parameters
+shield_execution_offset:
+  mean_m: [0.0, 0.12, 0.0]
+  standard_deviation_m: [0.0, 0.02, 0.0]

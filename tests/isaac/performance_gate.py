@@ -56,8 +56,10 @@ def main() -> int:
         shield = stage.GetPrimAtPath("/World/LeadShield")
         shield.GetAttribute("xformOp:translate").Set(Gf.Vec3d(1.2, 0.0, 0.9))
         changed = simulation.synchronize()
+        assert simulation.transport.statistics["traced_rays"] == activity_stats["traced_rays"]
+        simulation.dose_proxy_map(points)
         final_stats = simulation.transport.statistics
-        assert "/World/LeadShield" in changed
+        assert set(changed) == {"/World/LeadShield/Plate", "/World/LeadShield/Base"}
         assert final_stats["selectively_patched_rays"] > 0
         assert final_stats["selectively_patched_rays"] < first_stats["traced_rays"]
         assert uncached_seconds < 5.0

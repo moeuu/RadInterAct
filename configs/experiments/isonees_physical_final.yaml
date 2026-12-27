@@ -1,0 +1,28 @@
+schema_version: 1
+purpose: prospective_final_closed_solid_segment_and_scale_conditioned_estimator_verification_fresh_paired_seeds
+seeds:
+- 317
+- 421
+- 557
+policies:
+- scripted
+- open_loop
+- count_feedback
+acquisition_period_s: 0.016666666666666666
+integration_window_s: 1.0
+timeout_s: 3600
+conditions:
+- id: nominal
+  runtime_config: configs/scenarios/vertical_slice.runtime.json
+  treatment_model: configs/decontamination/concrete_surface.synthetic.yaml
+- id: low_efficiency
+  runtime_config: configs/scenarios/vertical_slice.runtime.json
+  treatment_model: configs/decontamination/concrete_surface.low_efficiency.synthetic.yaml
+- id: shield_offset
+  runtime_config: configs/scenarios/vertical_slice.runtime.json
+  treatment_model: configs/decontamination/concrete_surface.synthetic.yaml
+  disturbance_config: configs/experiments/shield_offset.yaml
+- id: hidden_source
+  runtime_config: configs/scenarios/vertical_slice.runtime.json
+  treatment_model: configs/decontamination/concrete_surface.synthetic.yaml
+  disturbance_config: configs/experiments/hidden_source.yaml

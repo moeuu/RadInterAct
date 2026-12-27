@@ -47,6 +47,16 @@ def _attribute_value(prim: Any, name: str, default: Any = None) -> Any:
     return value
 
 
+def require_face_indexed_surface(prim: Any) -> None:
+    """Keep activity, contact and water-treatment rows on the same face IDs."""
+    holes = _attribute_value(prim, "holeIndices")
+    if holes is not None and len(holes):
+        raise ValueError(
+            f"activity mesh {prim.GetPath()} contains USD hole faces; omit these faces "
+            "from the topology and regenerate the face-indexed activity map"
+        )
+
+
 def _stage_base_directory(stage: Any) -> Path:
     root_layer = stage.GetRootLayer()
     identifier = str(root_layer.realPath or root_layer.identifier)

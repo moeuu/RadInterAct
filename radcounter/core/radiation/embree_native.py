@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import import_module
 from types import ModuleType
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -36,6 +37,21 @@ def native_embree_available() -> bool:
     except EmbreeNativeUnavailable:
         return False
     return True
+
+
+def native_transport_used(statistics: Mapping[str, int], mode: str) -> bool:
+    """Require the counters of the solver that actually generated the rates."""
+    if mode == "multiple_scatter":
+        return statistics.get("scatter_histories", 0) > 0 and statistics.get(
+            "scatter_scored_probes", 0
+        ) > 0
+    if mode == "uncollided":
+        return (
+            statistics.get("scatter_scored_probes", 0) > 0
+            and statistics.get("scatter_histories") == 0
+            and statistics.get("scatter_collisions") == 0
+        )
+    return statistics.get("native_trace_calls", 0) > 0 and statistics.get("traced_rays", 0) > 0
 
 
 @dataclass(frozen=True)
@@ -257,6 +273,12 @@ class EmbreeTransportBackend:
         self._material_ids = material_ids
         self._geometry_id_by_mesh_id = geometry_id_by_mesh_id
 
+    def photon_scene(self) -> tuple[Any, tuple[str, ...]]:
+        """Use the actual committed geometry, including off-axis material."""
+        if self._scene is None:
+            raise RuntimeError("build_scene() must be called before photon transport")
+        return self._scene._scene, self._material_ids
+
     def update_instance_transform(
         self, mesh_id: str, transform: NDArray[np.float64]
     ) -> None:
@@ -320,7 +342,7 @@ class EmbreeTransportBackend:
         return PathLengthBatch(
             self._material_ids,
             lengths_m,
-            np.any(lengths_m > 0.0, axis=1),
+            np.any(~np.isfinite(lengths_m) | (lengths_m < 0), axis=1),
         )
 
     def trace_transmission(

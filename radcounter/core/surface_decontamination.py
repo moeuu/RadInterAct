@@ -23,12 +23,15 @@ def effective_contact_exposure_s(
     return dt_s * speed_factor
 
 
-def irregular_deposition_field(cells_x: int = 48, cells_y: int = 28) -> np.ndarray:
+def irregular_deposition_field(
+    cells_x: int = 48, cells_y: int = 28, *, rng: np.random.Generator | None = None
+) -> np.ndarray:
     """Return the canonical deterministic ragged contamination activity field.
 
     This is the flat-surface version used by the August 6, 2026 reference
     renders.  The numerical lattice is rectangular, but inactive cells remain
     absent so the authored source consists of lobes, holes, and detached drops.
+    A scene generator can supply a random stream to distort individual deposits.
     """
 
     if cells_x < 8 or cells_y < 8:
@@ -36,6 +39,13 @@ def irregular_deposition_field(cells_x: int = 48, cells_y: int = 28) -> np.ndarr
     x = np.linspace(-1.0, 1.0, cells_x)
     y = np.linspace(-1.0, 1.0, cells_y)
     xx, yy = np.meshgrid(x, y, indexing="xy")
+    if rng is not None:
+        phase_x, phase_y = rng.uniform(0.0, math.tau, 2)
+        shear = rng.uniform(-0.22, 0.22)
+        xx, yy = (
+            xx + shear * yy + 0.14 * np.sin(3.0 * yy + phase_x),
+            yy - shear * xx + 0.14 * np.sin(3.0 * xx + phase_y),
+        )
     plume = (
         2.6 * np.exp(-((xx - 0.28) ** 2 / 0.12 + (yy + 0.16) ** 2 / 0.22))
         + 1.9 * np.exp(-((xx + 0.28) ** 2 / 0.30 + (yy - 0.08) ** 2 / 0.10))

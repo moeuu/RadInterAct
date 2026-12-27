@@ -228,7 +228,7 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
         rendering_dt=1.0 / 60.0,
     )
     franka_articulation = world.scene.add(
-        SingleArticulation(config.countermeasure_root, name="radcounter_ridgeback_franka")
+        SingleArticulation(config.countermeasure_articulation, name="radcounter_ridgeback_franka")
     )
     carter_articulation = world.scene.add(
         WheeledRobot(

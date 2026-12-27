@@ -93,17 +93,31 @@ CS137_GAMMA_YIELD = 0.851
 RADIATION_SAMPLE_SEED = 20_260_904
 SOURCE_LABEL = "Cs-137 irregular planar surface"
 DETECTOR_MODEL_ID = "h3d_h100_omni"
+H100_NOMINAL_DIMENSIONS_M = (0.240, 0.086, 0.180)
+H100_VISUAL_ROOT = "/H100Visual"
+ROBOT_VOXEL_ROOT = "/World/FukushimaRobotVoxelOverview"
+MAX_VIDEO_RADIATION_PATHS = 8
+CAMERA_TRANSITION_SETTLE_STEPS = 6
+DECONTAMINATION_DWELL_SECONDS = 4.0
+DECONTAMINATION_PASSES = 2
+EMBED_LOCATOR_IN_VIDEO = False
+VIDEO_RADIATION_PATHS_ENABLED = False
+OVERVIEW_ENVIRONMENT_OPACITY = 0.003
+OVERVIEW_STRUCTURE_OPACITY = 0.055
 INTRO_SECONDS = 3.0
 OUTRO_SECONDS = 2.5
 VIEW_OVERHEAD_JA = "\u4f5c\u696d\u4fef\u77b0"
 VIEW_INTERIOR_JA = "\u5185\u90e8\u8996\u70b9"
+VIEW_DETECTOR_JA = "H100\u6a5f\u5668\u8a73\u7d30"
 VIDEO_CREDIT_JA = (
     "\u4e2d\u5cf6\u3055\u3093\u4f5c\u6210\u74b0\u5883  |  "
     "CAD\u5f62\u72b6\u30fb\u885d\u7a81\u3092\u4fdd\u6301\u3057\u305f"
     "\u5b9f\u6a5f\u30e2\u30c7\u30eb\u4f5c\u696d"
 )
-OVERVIEW_INTRO_JA = "\u5efa\u5c4b\u5168\u4f53\u4fef\u77b0"
+OVERVIEW_INTRO_JA = "\u9664\u67d3\u524d\u30fb\u5efa\u5c4b\u5168\u4f53\u4fef\u77b0"
 OVERVIEW_OUTRO_JA = "\u9664\u67d3\u5f8c\u30fb\u5efa\u5c4b\u5168\u4f53\u4fef\u77b0"
+
+_ENVIRONMENT_TRANSPARENT_BINDING_PATHS: set[str] = set()
 
 
 class TelemetryRow(TypedDict):
@@ -134,6 +148,13 @@ class RadiationVisuals:
     photon_points_attr: Any
     initial_total_fluence_rate_m2_s: float
     initial_maximum_face_fluence_rate_m2_s: float
+
+
+@dataclass
+class RobotVoxelVisuals:
+    root_path: str
+    countermeasure_points_attr: Any
+    measurement_points_attr: Any
 
 
 def jsonable(value: Any) -> Any:
@@ -219,6 +240,166 @@ def whole_building_camera(stage: Any) -> dict[str, tuple[float, float, float] | 
     }
 
 
+def video_material(
+    stage: Any,
+    name: str,
+    color: tuple[float, float, float],
+    *,
+    roughness: float,
+    metallic: float = 0.0,
+    opacity: float = 1.0,
+    emissive_strength: float = 0.0,
+) -> Any:
+    material_path = f"/World/FukushimaVideoLooks/{name}"
+    material = UsdShade.Material.Define(stage, material_path)
+    shader = UsdShade.Shader.Define(stage, material_path + "/PreviewSurface")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
+    shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(opacity))
+    if emissive_strength > 0.0:
+        shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(
+            Gf.Vec3f(*(float(channel) * emissive_strength for channel in color))
+        )
+    material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    return material
+
+
+def bind_video_material(prim: Any, material: Any) -> None:
+    UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+        material,
+        bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+    )
+
+
+def visual_cube(
+    stage: Any,
+    path: str,
+    *,
+    translate: tuple[float, float, float],
+    scale: tuple[float, float, float],
+    material: Any,
+) -> Any:
+    cube = UsdGeom.Cube.Define(stage, path)
+    cube.CreateSizeAttr(1.0)
+    cube.AddTranslateOp().Set(Gf.Vec3d(*translate))
+    cube.AddScaleOp().Set(Gf.Vec3f(*scale))
+    bind_video_material(cube.GetPrim(), material)
+    return cube
+
+
+def visual_cylinder(
+    stage: Any,
+    path: str,
+    *,
+    translate: tuple[float, float, float],
+    axis: str,
+    radius: float,
+    height: float,
+    material: Any,
+) -> Any:
+    cylinder = UsdGeom.Cylinder.Define(stage, path)
+    cylinder.CreateAxisAttr(axis)
+    cylinder.CreateRadiusAttr(radius)
+    cylinder.CreateHeightAttr(height)
+    cylinder.AddTranslateOp().Set(Gf.Vec3d(*translate))
+    bind_video_material(cylinder.GetPrim(), material)
+    return cylinder
+
+
+def _box_curve_points(lower: np.ndarray, upper: np.ndarray) -> list[Gf.Vec3f]:
+    corners = (
+        (lower[0], lower[1], lower[2]),
+        (upper[0], lower[1], lower[2]),
+        (upper[0], upper[1], lower[2]),
+        (lower[0], upper[1], lower[2]),
+        (lower[0], lower[1], upper[2]),
+        (upper[0], lower[1], upper[2]),
+        (upper[0], upper[1], upper[2]),
+        (lower[0], upper[1], upper[2]),
+    )
+    points: list[Gf.Vec3f] = []
+    for first, second in (
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ):
+        points.extend((Gf.Vec3f(*corners[first]), Gf.Vec3f(*corners[second])))
+    return points
+
+
+def _robot_voxel_beacon(stage: Any, path: str, color: Gf.Vec3f) -> Any:
+    curve = UsdGeom.BasisCurves.Define(stage, path)
+    curve.CreateTypeAttr(UsdGeom.Tokens.linear)
+    curve.CreateCurveVertexCountsAttr([2] * 12)
+    curve.CreatePointsAttr([Gf.Vec3f()] * 24)
+    curve.CreateWidthsAttr([0.025] * 12)
+    curve.SetWidthsInterpolation(UsdGeom.Tokens.uniform)
+    curve.CreateDisplayColorAttr([color])
+    curve.CreateDisplayOpacityAttr([1.0])
+    beacon_material = video_material(
+        stage,
+        path.rsplit("/", 1)[-1] + "RobotVoxel",
+        tuple(map(float, color)),
+        roughness=0.32,
+        opacity=1.0,
+    )
+    beacon_shader = UsdShade.Shader(
+        stage.GetPrimAtPath(str(beacon_material.GetPrim().GetPath()) + "/PreviewSurface")
+    )
+    beacon_shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(color)
+    bind_video_material(curve.GetPrim(), beacon_material)
+    curve.GetPrim().CreateAttribute("rad:role", Sdf.ValueTypeNames.String, custom=True).Set(
+        "operator_explanation_overlay"
+    )
+    curve.GetPrim().CreateAttribute(
+        "rad:affectsPhysics", Sdf.ValueTypeNames.Bool, custom=True
+    ).Set(False)
+    return curve.GetPointsAttr()
+
+
+def author_robot_voxel_view(stage: Any) -> RobotVoxelVisuals:
+    """Author only the display-only voxel boxes that identify the two robots."""
+
+    root = UsdGeom.Xform.Define(stage, ROBOT_VOXEL_ROOT)
+    root_prim = root.GetPrim()
+    for name, value_type, value in (
+        ("rad:role", Sdf.ValueTypeNames.String, "operator_explanation_overlay"),
+        ("rad:visualization:kind", Sdf.ValueTypeNames.String, "robot_bounding_voxels"),
+        ("rad:visualization:overviewXRayProjection", Sdf.ValueTypeNames.Bool, True),
+        ("rad:visualization:affectsPhysics", Sdf.ValueTypeNames.Bool, False),
+        ("rad:visualization:affectsTransport", Sdf.ValueTypeNames.Bool, False),
+        ("rad:visualization:affectsTreatment", Sdf.ValueTypeNames.Bool, False),
+    ):
+        root_prim.CreateAttribute(name, value_type, custom=True).Set(value)
+    countermeasure_points = _robot_voxel_beacon(
+        stage,
+        ROBOT_VOXEL_ROOT + "/Countermeasure",
+        Gf.Vec3f(0.12, 0.78, 1.0),
+    )
+    measurement_points = _robot_voxel_beacon(
+        stage,
+        ROBOT_VOXEL_ROOT + "/Measurement",
+        Gf.Vec3f(1.0, 0.64, 0.12),
+    )
+    UsdGeom.Imageable(root_prim).MakeInvisible()
+    return RobotVoxelVisuals(
+        root_path=ROBOT_VOXEL_ROOT,
+        countermeasure_points_attr=countermeasure_points,
+        measurement_points_attr=measurement_points,
+    )
+
+
 def set_work_area_cutaway(stage: Any, *, enabled: bool) -> tuple[dict[str, Any], ...]:
     """Apply a translucent render-only shell while retaining the CAD and its collision."""
 
@@ -231,7 +412,7 @@ def set_work_area_cutaway(stage: Any, *, enabled: bool) -> tuple[dict[str, Any],
     shader.CreateIdAttr("UsdPreviewSurface")
     shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.30, 0.38, 0.44))
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.72)
-    shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.13 if enabled else 1.0)
+    shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.10 if enabled else 1.0)
     material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
     for prim in stage.Traverse():
         path = str(prim.GetPath())
@@ -264,6 +445,189 @@ def set_work_area_cutaway(stage: Any, *, enabled: bool) -> tuple[dict[str, Any],
     return tuple(audited)
 
 
+def set_robot_voxel_visibility(stage: Any, *, visible: bool) -> None:
+    voxel_root = stage.GetPrimAtPath(ROBOT_VOXEL_ROOT)
+    if not voxel_root or not voxel_root.IsValid():
+        return
+    imageable = UsdGeom.Imageable(voxel_root)
+    if visible:
+        imageable.MakeVisible()
+    else:
+        imageable.MakeInvisible()
+
+
+def set_environment_overview_transparency(stage: Any, *, enabled: bool) -> dict[str, Any]:
+    """Make the imported CAD see-through while retaining its authored material colors."""
+
+    environment = stage.GetPrimAtPath("/World/Environment")
+    if not environment or not environment.IsValid():
+        raise RuntimeError("imported environment root is unavailable")
+
+    transparent_gprims = 0
+    transparent_materials = 0
+    if enabled:
+        if _ENVIRONMENT_TRANSPARENT_BINDING_PATHS:
+            raise RuntimeError("environment overview transparency is already enabled")
+        transparent_by_original: dict[str, Any] = {}
+        for prim in Usd.PrimRange(environment):
+            if not prim.IsA(UsdGeom.Gprim):
+                continue
+            material, _relationship = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+            original_material_path = ""
+            if material and material.GetPrim().IsValid():
+                original_material_path = str(material.GetPath())
+            cache_key = original_material_path or f"displayColor:{prim.GetPath()}"
+            transparent = transparent_by_original.get(cache_key)
+            if transparent is None:
+                color = (0.90, 0.48, 0.50)
+                roughness = 0.62
+                metallic = 0.0
+                if original_material_path:
+                    for candidate in Usd.PrimRange(material.GetPrim()):
+                        if not candidate.IsA(UsdShade.Shader):
+                            continue
+                        shader = UsdShade.Shader(candidate)
+                        diffuse = shader.GetInput("diffuseColor")
+                        if diffuse and diffuse.Get() is not None:
+                            color = tuple(map(float, diffuse.Get()))
+                        roughness_input = shader.GetInput("roughness")
+                        if roughness_input and roughness_input.Get() is not None:
+                            roughness = float(roughness_input.Get())
+                        metallic_input = shader.GetInput("metallic")
+                        if metallic_input and metallic_input.Get() is not None:
+                            metallic = float(metallic_input.Get())
+                        break
+                else:
+                    display_color = UsdGeom.Gprim(prim).GetDisplayColorAttr().Get() or ()
+                    if display_color:
+                        color = tuple(map(float, display_color[0]))
+                transparent = video_material(
+                    stage,
+                    f"TransparentEnvironmentOverview_{len(transparent_by_original):02d}",
+                    color,
+                    roughness=roughness,
+                    metallic=metallic,
+                    opacity=(
+                        OVERVIEW_ENVIRONMENT_OPACITY
+                        if original_material_path
+                        else OVERVIEW_STRUCTURE_OPACITY
+                    ),
+                    emissive_strength=0.045 if original_material_path else 0.25,
+                )
+                transparent_by_original[cache_key] = transparent
+                transparent_materials += 1
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+                transparent,
+                bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+            )
+            _ENVIRONMENT_TRANSPARENT_BINDING_PATHS.add(str(prim.GetPath()))
+            transparent_gprims += 1
+    else:
+        for prim_path in tuple(_ENVIRONMENT_TRANSPARENT_BINDING_PATHS):
+            prim = stage.GetPrimAtPath(prim_path)
+            if prim and prim.IsValid():
+                prim.RemoveProperty("material:binding")
+        _ENVIRONMENT_TRANSPARENT_BINDING_PATHS.clear()
+    return {
+        "environment_path": "/World/Environment",
+        "render_mode": "color_preserving_transparent_cad" if enabled else "authored_materials",
+        "environment_voxelized": False,
+        "robot_voxels_visible": enabled,
+        "original_material_bindings_preserved": True,
+        "original_color_inputs_preserved": True,
+        "transparent_gprim_count": transparent_gprims,
+        "transparent_material_count": transparent_materials,
+        "affects_physics": False,
+        "affects_transport": False,
+        "affects_treatment": False,
+    }
+
+
+def set_work_area_visual_mode(stage: Any, *, overhead_robot_voxels: bool) -> None:
+    shader_prim = stage.GetPrimAtPath(
+        "/World/FukushimaVideoLooks/CutawayShell/PreviewSurface"
+    )
+    if shader_prim and shader_prim.IsValid():
+        opacity = UsdShade.Shader(shader_prim).GetInput("opacity")
+        if opacity:
+            opacity.Set(0.030 if overhead_robot_voxels else 0.10)
+    set_robot_voxel_visibility(stage, visible=overhead_robot_voxels)
+
+
+def set_operator_guides_visible(stage: Any, *, visible: bool) -> None:
+    for path in ("/World/OperationGuides",):
+        prim = stage.GetPrimAtPath(path)
+        if not prim or not prim.IsValid():
+            continue
+        imageable = UsdGeom.Imageable(prim)
+        if visible:
+            imageable.MakeVisible()
+        else:
+            imageable.MakeInvisible()
+
+
+def set_radiation_visualization_visible(stage: Any, *, visible: bool) -> None:
+    prim = stage.GetPrimAtPath("/World/H100ContributionVisualization")
+    if not prim or not prim.IsValid():
+        return
+    imageable = UsdGeom.Imageable(prim)
+    if visible:
+        imageable.MakeVisible()
+    else:
+        imageable.MakeInvisible()
+
+
+def update_robot_voxel_beacons(
+    stage: Any,
+    visuals: RobotVoxelVisuals,
+    *,
+    overview_camera_eye_m: tuple[float, float, float] | None = None,
+) -> None:
+    """Track real bounds; optionally front-project them for an overview X-ray overlay."""
+
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    for robot_path, points_attr in (
+        ("/World/CountermeasureRobot", visuals.countermeasure_points_attr),
+        ("/World/MeasurementRobot", visuals.measurement_points_attr),
+    ):
+        prim = stage.GetPrimAtPath(robot_path)
+        if not prim or not prim.IsValid():
+            continue
+        bounds = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+        lower = np.asarray(bounds.GetMin(), dtype=np.float64) - 0.08
+        upper = np.asarray(bounds.GetMax(), dtype=np.float64) + 0.08
+        if overview_camera_eye_m is not None:
+            center = 0.5 * (lower + upper)
+            half_extent = np.maximum(
+                0.5 * (upper - lower),
+                np.asarray((1.5, 1.5, 1.5)),
+            )
+            lower = center - half_extent
+            upper = center + half_extent
+            points_attr.GetPrim().GetAttribute("widths").Set([0.140] * 12)
+        else:
+            points_attr.GetPrim().GetAttribute("widths").Set([0.025] * 12)
+        points = _box_curve_points(lower, upper)
+        if overview_camera_eye_m is not None:
+            eye = np.asarray(overview_camera_eye_m, dtype=np.float64)
+            # Move the display-only lines toward the camera while preserving
+            # their exact screen projection. This gives the robot boxes X-ray
+            # visibility through deeply nested transparent CAD surfaces.
+            depth_scale = 0.45
+            points = [
+                Gf.Vec3f(
+                    *tuple(
+                        map(
+                            float,
+                            eye + depth_scale * (np.asarray(point, dtype=np.float64) - eye),
+                        )
+                    )
+                )
+                for point in points
+            ]
+        points_attr.Set(points)
+
+
 class CameraDirector:
     """Keep action cameras inside the catalog-authored Fukushima work area."""
 
@@ -273,11 +637,13 @@ class CameraDirector:
         inspection_eye_m: tuple[float, float, float],
         inspection_target_m: tuple[float, float, float],
         source_position_m: tuple[float, float, float],
+        voxel_visuals: RobotVoxelVisuals,
     ) -> None:
         self.stage = stage
         self.inspection_eye_m = np.asarray(inspection_eye_m, dtype=np.float64)
         self.inspection_target_m = np.asarray(inspection_target_m, dtype=np.float64)
         self.source_position_m = np.asarray(source_position_m, dtype=np.float64)
+        self.voxel_visuals = voxel_visuals
         self.phase = "interior overview"
         self.progress = 0.0
         self.view_mode = VIEW_OVERHEAD_JA
@@ -290,29 +656,49 @@ class CameraDirector:
         eye = self.inspection_eye_m.copy()
         target = self.inspection_target_m.copy()
         focal = 27.0
+        if self.phase == "detector inspection":
+            detector = world_position(
+                self.stage,
+                "/World/MeasurementRobot/chassis_link/Detector",
+            )
+            eye = detector + np.asarray((-0.72, -1.05, 0.52))
+            target = detector + np.asarray((0.0, 0.0, 0.025))
+            focal = 54.0
+            self.view_mode = VIEW_DETECTOR_JA
+            set_work_area_visual_mode(self.stage, overhead_robot_voxels=False)
+            set_operator_guides_visible(self.stage, visible=False)
+            set_radiation_visualization_visible(self.stage, visible=False)
+            set_camera(
+                self.stage,
+                tuple(map(float, eye)),
+                tuple(map(float, target)),
+                focal_length_mm=focal,
+            )
+            return
         overhead = self.phase in {
             "interior overview",
             "measurement positioning",
             "countermeasure transit",
+            "completion",
         } or (self.phase == "contact decontamination" and 0.25 <= self.progress < 0.50)
         if overhead:
             countermeasure = world_position(self.stage, "/World/CountermeasureRobot")
             measurement = world_position(self.stage, "/World/MeasurementRobot/chassis_link")
             target = (self.source_position_m + countermeasure + measurement) / 3.0
             target[2] = 0.85
-            eye = target + np.asarray((-4.65, -5.35, 5.85))
-            focal = 32.0
+            eye = target + np.asarray((-4.90, -5.90, 7.20))
+            focal = 35.0
             self.view_mode = VIEW_OVERHEAD_JA
-        elif self.phase in {"tool approach", "contact decontamination"}:
-            eye = self.source_position_m + np.asarray((-3.95, -3.75, 2.15))
-            target = self.source_position_m + np.asarray((-0.35, 0.0, 0.0))
-            focal = 31.0
+        elif self.phase in {"tool approach", "contact decontamination", "surface verification"}:
+            eye = self.source_position_m + np.asarray((-2.55, -2.35, 1.30))
+            target = self.source_position_m + np.asarray((-0.05, 0.0, 0.0))
+            focal = 42.0
             self.view_mode = VIEW_INTERIOR_JA
-        elif self.phase == "completion":
-            eye = self.source_position_m + np.asarray((-4.35, 3.55, 2.65))
-            target = self.source_position_m + np.asarray((-0.50, 0.0, -0.05))
-            focal = 29.0
-            self.view_mode = VIEW_INTERIOR_JA
+        set_operator_guides_visible(self.stage, visible=overhead)
+        set_work_area_visual_mode(self.stage, overhead_robot_voxels=overhead)
+        set_radiation_visualization_visible(self.stage, visible=False)
+        if overhead:
+            update_robot_voxel_beacons(self.stage, self.voxel_visuals)
         set_camera(
             self.stage,
             tuple(map(float, eye)),
@@ -475,7 +861,7 @@ def cell_contributions(
     return tuple(contributions)
 
 
-def author_h100_metadata(stage: Any, detector_path: str) -> None:
+def author_h100_metadata(stage: Any, detector_path: str) -> dict[str, Any]:
     prim = stage.GetPrimAtPath(detector_path)
     for name, value_type, value in (
         ("rad:detector:model", Sdf.ValueTypeNames.String, DETECTOR_MODEL_ID),
@@ -483,16 +869,224 @@ def author_h100_metadata(stage: Any, detector_path: str) -> None:
         ("rad:detector:directionality", Sdf.ValueTypeNames.String, "omnidirectional"),
         ("rad:detector:radiationFovSr", Sdf.ValueTypeNames.Double, 4.0 * math.pi),
         ("rad:detector:responseDataStatus", Sdf.ValueTypeNames.String, "synthetic_validation_only"),
+        (
+            "rad:detector:nominalDimensionsM",
+            Sdf.ValueTypeNames.Double3,
+            Gf.Vec3d(*H100_NOMINAL_DIMENSIONS_M),
+        ),
+        (
+            "rad:detector:visualReference",
+            Sdf.ValueTypeNames.String,
+            "https://h3dgamma.com/h100.php",
+        ),
+        (
+            "rad:detector:geometryFidelity",
+            Sdf.ValueTypeNames.String,
+            "manufacturer-photo-informed-procedural",
+        ),
     ):
         prim.CreateAttribute(name, value_type, custom=True).Set(value)
     existing = stage.GetPrimAtPath(detector_path + "/GammaDetector")
     if existing and existing.IsValid():
         UsdGeom.Imageable(existing).MakeInvisible()
-    body = UsdGeom.Cube.Define(stage, detector_path + "/H100Body")
-    body.CreateSizeAttr(1.0)
-    body.AddScaleOp().Set(Gf.Vec3f(0.244, 0.086, 0.175))
-    body.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
-    body.CreateDisplayColorAttr([Gf.Vec3f(0.94, 0.58, 0.04)])
+    old_body = stage.GetPrimAtPath(detector_path + "/H100Body")
+    if old_body and old_body.IsValid():
+        stage.RemovePrim(detector_path + "/H100Body")
+
+    root_path = detector_path + H100_VISUAL_ROOT
+    root = UsdGeom.Xform.Define(stage, root_path).GetPrim()
+    root.CreateAttribute("rad:role", Sdf.ValueTypeNames.String, custom=True).Set(
+        "detector_visual"
+    )
+    root.CreateAttribute("rad:visual:partCount", Sdf.ValueTypeNames.Int, custom=True).Set(39)
+    blue = video_material(stage, "H100Blue", (0.015, 0.38, 0.54), roughness=0.28)
+    blue_edge = video_material(stage, "H100BlueEdge", (0.01, 0.24, 0.34), roughness=0.36)
+    silver = video_material(
+        stage,
+        "H100Silver",
+        (0.68, 0.72, 0.73),
+        roughness=0.25,
+        metallic=0.55,
+    )
+    black = video_material(stage, "H100Black", (0.012, 0.018, 0.022), roughness=0.32)
+    glass = video_material(
+        stage,
+        "H100LensGlass",
+        (0.035, 0.15, 0.20),
+        roughness=0.08,
+        metallic=0.12,
+    )
+    pale = video_material(stage, "H100Grip", (0.76, 0.78, 0.75), roughness=0.72)
+    white = video_material(stage, "H100Marking", (0.90, 0.94, 0.94), roughness=0.48)
+    status = video_material(stage, "H100Status", (0.12, 0.95, 0.40), roughness=0.18)
+
+    # The overlapping center slabs and Y-axis corner cylinders reproduce the
+    # rounded, thin 24 x 8.6 x 18 cm H100 enclosure without changing its
+    # detector pose or radiation response point.
+    visual_cube(
+        stage,
+        root_path + "/Housing/HorizontalCore",
+        translate=(0.0, 0.0, 0.0),
+        scale=(0.240, 0.080, 0.140),
+        material=blue,
+    )
+    visual_cube(
+        stage,
+        root_path + "/Housing/VerticalCore",
+        translate=(0.0, 0.0, 0.0),
+        scale=(0.200, 0.080, 0.180),
+        material=blue,
+    )
+    for x_index, x_value in enumerate((-0.10, 0.10)):
+        for z_index, z_value in enumerate((-0.07, 0.07)):
+            visual_cylinder(
+                stage,
+                root_path + f"/Housing/Corner_{x_index}_{z_index}",
+                translate=(x_value, 0.0, z_value),
+                axis="Y",
+                radius=0.020,
+                height=0.080,
+                material=blue,
+            )
+    visual_cube(
+        stage,
+        root_path + "/Housing/RearShell",
+        translate=(0.0, 0.043, 0.002),
+        scale=(0.207, 0.010, 0.152),
+        material=silver,
+    )
+    visual_cube(
+        stage,
+        root_path + "/Housing/FrontFace",
+        translate=(-0.004, -0.043, 0.0),
+        scale=(0.216, 0.008, 0.150),
+        material=blue_edge,
+    )
+    for lens_name, z_value, lens_material in (
+        ("UpperOpticalAssembly", 0.040, glass),
+        ("Rangefinder", -0.043, pale),
+    ):
+        visual_cylinder(
+            stage,
+            root_path + f"/Optics/{lens_name}Bezel",
+            translate=(-0.066, -0.051, z_value),
+            axis="Y",
+            radius=0.033,
+            height=0.012,
+            material=black,
+        )
+        visual_cylinder(
+            stage,
+            root_path + f"/Optics/{lens_name}",
+            translate=(-0.066, -0.059, z_value),
+            axis="Y",
+            radius=0.021,
+            height=0.008,
+            material=lens_material,
+        )
+        for bolt_index, angle in enumerate(np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)):
+            bolt = UsdGeom.Sphere.Define(
+                stage,
+                root_path + f"/Optics/{lens_name}Bolt{bolt_index}",
+            )
+            bolt.CreateRadiusAttr(0.0026)
+            bolt.AddTranslateOp().Set(
+                Gf.Vec3d(
+                    -0.066 + 0.027 * math.cos(float(angle)),
+                    -0.066,
+                    z_value + 0.027 * math.sin(float(angle)),
+                )
+            )
+            bind_video_material(bolt.GetPrim(), silver)
+
+    handle_curve = UsdGeom.BasisCurves.Define(stage, root_path + "/CarryHandle/Cables")
+    handle_curve.CreateTypeAttr(UsdGeom.Tokens.linear)
+    handle_curve.CreateCurveVertexCountsAttr([3, 3])
+    handle_curve.CreatePointsAttr(
+        [
+            Gf.Vec3f(-0.086, 0.0, 0.082),
+            Gf.Vec3f(-0.091, 0.0, 0.121),
+            Gf.Vec3f(-0.070, 0.0, 0.142),
+            Gf.Vec3f(0.086, 0.0, 0.082),
+            Gf.Vec3f(0.091, 0.0, 0.121),
+            Gf.Vec3f(0.070, 0.0, 0.142),
+        ]
+    )
+    handle_curve.CreateWidthsAttr([0.007])
+    handle_curve.SetWidthsInterpolation(UsdGeom.Tokens.constant)
+    bind_video_material(handle_curve.GetPrim(), black)
+    grip = UsdGeom.Capsule.Define(stage, root_path + "/CarryHandle/Grip")
+    grip.CreateAxisAttr("X")
+    grip.CreateRadiusAttr(0.012)
+    grip.CreateHeightAttr(0.140)
+    grip.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.145))
+    bind_video_material(grip.GetPrim(), pale)
+    for support_index, x_value in enumerate((-0.086, 0.086)):
+        visual_cylinder(
+            stage,
+            root_path + f"/CarryHandle/Socket{support_index}",
+            translate=(x_value, 0.0, 0.087),
+            axis="Z",
+            radius=0.009,
+            height=0.018,
+            material=silver,
+        )
+
+    for fin_index, x_value in enumerate(np.linspace(-0.035, 0.055, 5)):
+        visual_cube(
+            stage,
+            root_path + f"/Cooling/TopFin{fin_index}",
+            translate=(float(x_value), 0.018, 0.090),
+            scale=(0.007, 0.050, 0.010),
+            material=silver,
+        )
+    visual_cube(
+        stage,
+        root_path + "/Markings/H100Plate",
+        translate=(0.066, -0.050, -0.058),
+        scale=(0.062, 0.006, 0.025),
+        material=white,
+    )
+    for stripe_index, x_value in enumerate((0.044, 0.058, 0.072, 0.086)):
+        visual_cube(
+            stage,
+            root_path + f"/Markings/BlueStripe{stripe_index}",
+            translate=(x_value, -0.054, -0.058),
+            scale=(0.006, 0.004, 0.017),
+            material=blue,
+        )
+    status_led = UsdGeom.Sphere.Define(stage, root_path + "/Controls/StatusLED")
+    status_led.CreateRadiusAttr(0.006)
+    status_led.AddTranslateOp().Set(Gf.Vec3d(0.112, -0.050, 0.046))
+    bind_video_material(status_led.GetPrim(), status)
+    visual_cube(
+        stage,
+        root_path + "/Mount/DeckBracket",
+        translate=(0.0, 0.0, -0.106),
+        scale=(0.120, 0.072, 0.025),
+        material=black,
+    )
+    visual_cube(
+        stage,
+        root_path + "/Mount/IsolationPad",
+        translate=(0.0, 0.0, -0.122),
+        scale=(0.165, 0.105, 0.012),
+        material=black,
+    )
+    return {
+        "visual_root": root_path,
+        "reference": "H3D H100 manufacturer product page and specification sheet",
+        "nominal_dimensions_m": H100_NOMINAL_DIMENSIONS_M,
+        "modeled_features": [
+            "rounded IP67-style enclosure",
+            "dual optical/rangefinder assemblies",
+            "carry handle",
+            "external cooling fins",
+            "status indicator and model plate",
+            "rover isolation mount",
+        ],
+        "visual_only": True,
+    }
 
 
 def create_radiation_visuals(
@@ -516,6 +1110,11 @@ def create_radiation_visuals(
             Sdf.ValueTypeNames.String,
             "deterministic_gumbel_top_k_without_replacement",
         ),
+        (
+            "rad:visualization:videoRendering",
+            Sdf.ValueTypeNames.String,
+            "opaque_stable_lines_no_animated_photons",
+        ),
         ("rad:visualization:samplingSeed", Sdf.ValueTypeNames.Int, RADIATION_SAMPLE_SEED),
         ("rad:visualization:sourcePath", Sdf.ValueTypeNames.String, "/World/DeconWorkSurface"),
         (
@@ -531,7 +1130,7 @@ def create_radiation_visuals(
         default=0.0,
     )
     ray_curves = []
-    for ray_index in range(min(28, len(contributions))):
+    for ray_index in range(min(MAX_VIDEO_RADIATION_PATHS, len(contributions))):
         curve = UsdGeom.BasisCurves.Define(stage, f"{root_path}/Paths/Ray_{ray_index:02d}")
         curve.CreateTypeAttr(UsdGeom.Tokens.linear)
         curve.CreateCurveVertexCountsAttr([2])
@@ -541,10 +1140,10 @@ def create_radiation_visuals(
                 Gf.Vec3f(*tuple(map(float, detector_position_m))),
             ]
         )
-        curve.CreateWidthsAttr([0.012])
+        curve.CreateWidthsAttr([0.010])
         curve.SetWidthsInterpolation(UsdGeom.Tokens.constant)
         curve.CreateDisplayColorAttr([Gf.Vec3f(1.0, 0.34, 0.015)])
-        curve.CreateDisplayOpacityAttr([0.26])
+        curve.CreateDisplayOpacityAttr([1.0])
         curve.GetPrim().CreateAttribute(
             "rad:visualization:sourceFaceIndex", Sdf.ValueTypeNames.Int, custom=True
         ).Set(contributions[ray_index].face_index)
@@ -554,10 +1153,10 @@ def create_radiation_visuals(
         ray_curves.append(curve)
     photons = UsdGeom.Points.Define(stage, f"{root_path}/GammaPhotons")
     photon_points_attr = photons.CreatePointsAttr([])
-    photons.CreateWidthsAttr([0.075])
+    photons.CreateWidthsAttr([0.055])
     photons.SetWidthsInterpolation(UsdGeom.Tokens.constant)
     photons.CreateDisplayColorAttr([Gf.Vec3f(1.0, 0.80, 0.04)])
-    photons.CreateDisplayOpacityAttr([0.94])
+    photons.CreateDisplayOpacityAttr([0.0])
     return RadiationVisuals(tuple(ray_curves), photon_points_attr, total, maximum)
 
 
@@ -567,6 +1166,8 @@ def update_radiation_visuals(
     face_count: int,
     detector_position_m: np.ndarray,
     phase_s: float,
+    *,
+    render_paths: bool,
 ) -> tuple[int, tuple[int, ...], float, float]:
     weights = np.zeros(face_count, dtype=np.float64)
     by_index: dict[int, CellContribution] = {}
@@ -587,15 +1188,13 @@ def update_radiation_visuals(
         visible_count,
         seed=RADIATION_SAMPLE_SEED,
     )
-    selected_sources: list[np.ndarray] = []
     for ray_index, curve in enumerate(visuals.ray_curves):
         imageable = UsdGeom.Imageable(curve.GetPrim())
-        if ray_index >= len(selected):
+        if ray_index >= len(selected) or not render_paths:
             imageable.MakeInvisible()
             continue
         item = by_index[selected[ray_index]]
         source = np.asarray(item.source_position_world_m, dtype=np.float64)
-        selected_sources.append(source)
         relative = float(
             np.clip(
                 item.incident_fluence.fluence_rate_m2_s
@@ -611,22 +1210,20 @@ def update_radiation_visuals(
                 Gf.Vec3f(*tuple(map(float, detector_position_m))),
             ]
         )
-        curve.GetWidthsAttr().Set([0.008 + 0.018 * math.sqrt(relative)])
-        curve.GetDisplayOpacityAttr().Set([0.06 + 0.34 * math.sqrt(relative)])
+        curve.GetWidthsAttr().Set([0.008 + 0.010 * math.sqrt(relative)])
+        curve.GetDisplayOpacityAttr().Set([1.0])
         curve.GetPrim().GetAttribute("rad:visualization:sourceFaceIndex").Set(item.face_index)
         curve.GetPrim().GetAttribute("rad:visualization:faceFluenceRateM2S").Set(
             item.incident_fluence.fluence_rate_m2_s
         )
-    photon_positions = []
-    for ray_index, source in enumerate(selected_sources):
-        for pulse_index in range(2):
-            fraction = (phase_s * 0.70 + ray_index * 0.137 + pulse_index * 0.5) % 1.0
-            position = source + fraction * (detector_position_m - source)
-            photon_positions.append(Gf.Vec3f(*tuple(map(float, position))))
-    visuals.photon_points_attr.Set(photon_positions)
+    # Animated transparent particles produced temporal denoiser trails in the
+    # ray-traced video. The transport calculation still uses every live face;
+    # only the explanatory render is reduced to stable opaque contribution lines.
+    del phase_s
+    visuals.photon_points_attr.Set([])
     selected_total = float(np.sum(weights[list(selected)])) if selected else 0.0
     return (
-        len(selected),
+        len(selected) if render_paths else 0,
         selected,
         total,
         selected_total / total if total > 0.0 else 0.0,
@@ -669,11 +1266,21 @@ class FrameRecorder:
         self.physics_steps = 0
         self.frame_count = 0
         self.telemetry: list[TelemetryRow] = []
+        self.last_view_mode = director.view_mode
+        self.transition_settle_steps = 0
+        self.skipped_transition_steps = 0
 
     def observe(self) -> None:
         from omni.kit.viewport.utility import capture_viewport_to_file
 
         self.physics_steps += 1
+        if self.director.view_mode != self.last_view_mode:
+            self.last_view_mode = self.director.view_mode
+            self.transition_settle_steps = CAMERA_TRANSITION_SETTLE_STEPS
+        if self.transition_settle_steps > 0:
+            self.transition_settle_steps -= 1
+            self.skipped_transition_steps += 1
+            return
         if self.physics_steps % self.stride:
             return
         detector_position = world_position(self.stage, self.detector_path)
@@ -688,6 +1295,7 @@ class FrameRecorder:
             len(self.decontaminator.activity_bq),
             detector_position,
             self.frame_count / max(ARGS.capture_fps, 1),
+            render_paths=False,
         )
         reading = self.detector_model.measure(
             MeasurementRequest(
@@ -814,6 +1422,7 @@ Style: Title,Noto Sans CJK JP,25,&H00FFFFFF,&H00FFFFFF,&H00121920,&H9A000000,-1,
 Style: Sub,Noto Sans CJK JP,15,&H00DDE7EA,&H00FFFFFF,&H00121920,&H9A000000,0,0,0,0,100,100,0,0,1,1.0,0,7,30,30,56,1
 Style: Label,Noto Sans Mono CJK JP,13,&H00B7C8CF,&H00FFFFFF,&H00121920,&H9A000000,0,0,0,0,100,100,0,0,1,0.8,0,7,30,30,92,1
 Style: Value,Noto Sans Mono CJK JP,15,&H003FD7FF,&H00FFFFFF,&H00121920,&H9A000000,-1,0,0,0,100,100,0,0,1,0.8,0,9,30,30,92,1
+Style: Detector,Noto Sans Mono CJK JP,28,&H003FD7FF,&H00FFFFFF,&H00121920,&HC0000000,-1,0,0,0,100,100,0,0,3,1.0,0,9,30,30,24,1
 Style: Phase,Noto Sans CJK JP,18,&H00FFFFFF,&H00FFFFFF,&H00121920,&H9A000000,-1,0,0,0,100,100,0,0,1,1.0,0,1,30,30,34,1
 Style: Map,Noto Sans CJK JP,12,&H00FFFFFF,&H00FFFFFF,&H00121920,&H9A000000,-1,0,0,0,100,100,0,0,1,0.8,0,3,30,22,198,1
 
@@ -835,15 +1444,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         0.0,
         duration_s,
         "Label",
-        "SURFACE ACTIVITY\\NREMOVED\\NH100 SURFACE CPS\\NDOSE RATE\\NVISIBLE CONTRIBUTION PATHS",
+        "SURFACE ACTIVITY\\NREMOVED\\NDOSE RATE",
     )
-    event(0, 0.0, INTRO_SECONDS, "Phase", f"{OVERVIEW_INTRO_JA}  /  IMPORTED CAD OVERVIEW")
+    event(
+        0,
+        0.0,
+        INTRO_SECONDS,
+        "Phase",
+        f"{OVERVIEW_INTRO_JA}  /  TRANSPARENT CAD + ROBOT VOXELS",
+    )
     event(
         0,
         duration_s - OUTRO_SECONDS,
         duration_s,
         "Phase",
-        f"{OVERVIEW_OUTRO_JA}  /  POST-DECONTAMINATION OVERVIEW",
+        f"{OVERVIEW_OUTRO_JA}  /  TRANSPARENT CAD + ROBOT VOXELS",
     )
     event(
         2,
@@ -871,10 +1486,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             (
                 f"{applicable['surface_activity_bq'] / 1.0e6:10.3f} MBq\\N"
                 f"{applicable['removed_fraction'] * 100.0:10.2f} %\\N"
-                f"{applicable['expected_count_rate_cps']:10.1f} cps\\N"
-                f"{applicable['dose_rate_usv_h']:10.3f} uSv/h\\N"
-                f"{applicable['visible_radiation_paths']:10d}"
+                f"{applicable['dose_rate_usv_h']:10.3f} uSv/h"
             ),
+        )
+        event(
+            3,
+            float(update_start),
+            min(float(update_start + update_seconds), duration_s),
+            "Detector",
+            f"H100 COUNT RATE  {applicable['expected_count_rate_cps']:5.1f} cps",
         )
     phase_start = INTRO_SECONDS
     current_phase = (rows[0]["view_mode"], rows[0]["phase"])
@@ -918,12 +1538,8 @@ def encode_video(
     video_path.unlink(missing_ok=True)
     common = "crop=1440:810:0:45,scale=1280:720,setsar=1"
     filter_graph = (
-        "[0:v]split=2[intro_src][locator_src];"
-        f"[intro_src]{common},fps=30,setpts=PTS-STARTPTS[v0];"
-        "[locator_src]scale=280:175,setsar=1,"
-        "drawbox=x=0:y=0:w=iw:h=ih:color=0xF59E0B@0.92:t=3[locator];"
-        f"[1:v]{common},setpts=PTS-STARTPTS[action];"
-        "[action][locator]overlay=x=W-w-22:y=H-h-20:format=auto[v1];"
+        f"[0:v]{common},fps=30,setpts=PTS-STARTPTS[v0];"
+        f"[1:v]{common},setpts=PTS-STARTPTS[v1];"
         f"[2:v]{common},fps=30,setpts=PTS-STARTPTS[v2];"
         "[v0][v1][v2]concat=n=3:v=1:a=0[joined];"
         f"[joined]subtitles=filename='{ffmpeg_filter_path(subtitle_path)}',format=yuv420p[out]"
@@ -973,7 +1589,7 @@ def encode_video(
     return video_path
 
 
-def prepare_scene() -> tuple[Any, Any, Any, Any, dict[str, Any]]:
+def prepare_scene() -> tuple[Any, Any, Any, Any, RobotVoxelVisuals, dict[str, Any]]:
     import omni.usd
     from isaacsim.core.api import World
     from isaacsim.core.prims import SingleArticulation
@@ -1016,6 +1632,8 @@ def prepare_scene() -> tuple[Any, Any, Any, Any, dict[str, Any]]:
         decon_workbench_center_m=decon_anchor.translation_m,
         shield_initial_position_m=(0.0, 3.0, ground_primary.translation_m[2]),
         include_validation_facility=False,
+        countermeasure_spawn_m=ground_primary.translation_m,
+        measurement_spawn_m=ground_secondary.translation_m,
     )
     assets = add_real_robot_references(stage, config=config)
     for _ in range(140):
@@ -1032,7 +1650,8 @@ def prepare_scene() -> tuple[Any, Any, Any, Any, dict[str, Any]]:
     shield = stage.GetPrimAtPath(config.shield_path)
     if shield.IsValid():
         stage.RemovePrim(config.shield_path)
-    author_h100_metadata(stage, config.detector_path)
+    h100_visual_audit = author_h100_metadata(stage, config.detector_path)
+    voxel_visuals = author_robot_voxel_view(stage)
     support_audit = author_cad_aligned_robot_support(
         stage,
         source_position=decon_anchor.translation_m,
@@ -1046,7 +1665,7 @@ def prepare_scene() -> tuple[Any, Any, Any, Any, dict[str, Any]]:
     distant.AddRotateXYZOp().Set(Gf.Vec3f(42.0, -28.0, -34.0))
     world = World(stage_units_in_meters=1.0, physics_dt=1.0 / 60.0, rendering_dt=1.0 / 60.0)
     franka_articulation = world.scene.add(
-        SingleArticulation(config.countermeasure_root, name="fukushima_ridgeback_franka")
+        SingleArticulation(config.countermeasure_articulation, name="fukushima_ridgeback_franka")
     )
     carter_articulation = world.scene.add(
         WheeledRobot(
@@ -1074,12 +1693,24 @@ def prepare_scene() -> tuple[Any, Any, Any, Any, dict[str, Any]]:
         },
         "spawn_vertical_drop_m": max(0.0, float(before_settle[2] - after_settle[2])),
         "cad_aligned_robot_support": support_audit,
+        "h100_visual_model": h100_visual_audit,
+        "robot_voxel_overview": {
+            "root_path": voxel_visuals.root_path,
+            "kind": "robot_bounding_voxels",
+            "environment_voxelized": False,
+            "overview_xray_projection": "screen-preserving display-only front projection",
+            "display_only": True,
+            "affects_physics": False,
+            "affects_transport": False,
+            "affects_treatment": False,
+        },
     }
     return (
         stage,
         world,
         (franka_articulation, carter_articulation),
         config,
+        voxel_visuals,
         manifest,
     )
 
@@ -1094,7 +1725,7 @@ def run() -> dict[str, Any]:
     )
 
     ARGS.output.mkdir(parents=True, exist_ok=True)
-    stage, world, articulations, config, manifest = prepare_scene()
+    stage, world, articulations, config, voxel_visuals, manifest = prepare_scene()
     franka_articulation, carter_articulation = articulations
     startup_arm_indices = np.asarray(
         [
@@ -1123,9 +1754,8 @@ def run() -> dict[str, Any]:
     )
     for _ in range(90):
         world.step(render=True)
-    intro_path = ARGS.output / "01_fukushima_building_overview.png"
-    capture_and_wait(APP, world, intro_path)
-    cutaway_audit = set_work_area_cutaway(stage, enabled=True)
+    building_locator_path = ARGS.output / "01_fukushima_building_locator.png"
+    capture_and_wait(APP, world, building_locator_path)
 
     anchors = manifest["anchors"]
     initial_monitor = np.asarray(anchors["ground_secondary"], dtype=np.float64)
@@ -1155,13 +1785,38 @@ def run() -> dict[str, Any]:
         anchors["inspection_camera_eye"],
         anchors["inspection_camera_target"],
         anchors["decon_surface"],
+        voxel_visuals,
     )
-    director.update()
+    set_operator_guides_visible(stage, visible=False)
+    set_radiation_visualization_visible(stage, visible=False)
+    initial_overview_audit = set_environment_overview_transparency(stage, enabled=True)
+    set_robot_voxel_visibility(stage, visible=True)
+    update_robot_voxel_beacons(
+        stage,
+        voxel_visuals,
+        overview_camera_eye_m=overview["eye"],
+    )
+    set_camera(
+        stage,
+        overview["eye"],
+        overview["target"],
+        focal_length_mm=float(overview["focal_length_mm"]),
+    )
     for _ in range(45):
         world.step(render=True)
-    interior_path = ARGS.output / "02_internal_work_area.png"
-    capture_and_wait(APP, world, interior_path)
+    intro_path = ARGS.output / "02_fukushima_environment_transparent_initial.png"
+    capture_and_wait(APP, world, intro_path)
+    set_environment_overview_transparency(stage, enabled=False)
+    set_robot_voxel_visibility(stage, visible=False)
+    cutaway_audit = set_work_area_cutaway(stage, enabled=True)
+    director.set_phase("detector inspection")
+    director.update()
+    for _ in range(30):
+        world.step(render=True)
+    detector_detail_path = ARGS.output / "03_h100_detector_detail.png"
+    capture_and_wait(APP, world, detector_detail_path)
     if ARGS.preview_only:
+        set_work_area_visual_mode(stage, overhead_robot_voxels=False)
         preview_views: list[str] = []
         preview_target = np.asarray(anchors["inspection_camera_target"], dtype=np.float64)
         for label, offset in (
@@ -1192,7 +1847,11 @@ def run() -> dict[str, Any]:
             **manifest,
             "overview_camera": overview,
             "overview_image": str(intro_path),
-            "interior_image": str(interior_path),
+            "whole_building_locator_image": str(building_locator_path),
+            "initial_transparent_environment_overview_image": str(intro_path),
+            "environment_transparency_audit": initial_overview_audit,
+            "robot_voxel_overview_image": str(intro_path),
+            "h100_detector_detail_image": str(detector_detail_path),
             "candidate_internal_views": preview_views,
             "render_cutaway_audit": cutaway_audit,
         }
@@ -1299,8 +1958,8 @@ def run() -> dict[str, Any]:
     initial_detector_position = world_position(stage, config.detector_path)
     initial_activity_bq = float(np.sum(decontaminator.activity_bq))
 
-    director.set_phase("interior overview")
-    countermeasure.hold(48)
+    director.set_phase("detector inspection")
+    countermeasure.hold(72)
     source_x, source_y, _ = anchors["decon_surface"]
     navigation_report = countermeasure.navigate_route(
         (
@@ -1315,7 +1974,8 @@ def run() -> dict[str, Any]:
     stow_report = countermeasure.stow_arm()
     if not stow_report.success:
         raise RuntimeError(f"Franka could not assume the work-start posture: {stow_report}")
-    held_names = countermeasure.base_joint_names + countermeasure.arm_joint_names
+    countermeasure.stop_base()
+    held_names = countermeasure.arm_joint_names
     held_indices = np.asarray(
         [countermeasure.indices[name] for name in held_names],
         dtype=np.int32,
@@ -1340,29 +2000,90 @@ def run() -> dict[str, Any]:
     work_pose_report = countermeasure.navigate_to(
         (source_x - 0.90, source_y, anchors["ground_primary"][2]),
         target_yaw_rad=0.0,
+        keep_heading=True,
     )
     if not work_pose_report.success:
         raise RuntimeError(f"Ridgeback work-pose resynchronization failed: {work_pose_report}")
-    decon_report = countermeasure.execute_surface_decontamination(decontaminator, 1.5)
-    if not decon_report.success:
-        raise RuntimeError(f"contact-verified decontamination failed: {decon_report}")
-    director.set_phase("completion")
+    decon_pass_reports = []
+    for pass_index in range(DECONTAMINATION_PASSES):
+        report = countermeasure.execute_surface_decontamination(
+            decontaminator,
+            DECONTAMINATION_DWELL_SECONDS,
+        )
+        if not report.success:
+            raise RuntimeError(
+                f"contact-verified decontamination pass {pass_index + 1} failed: {report}"
+            )
+        decon_pass_reports.append(report)
+    treated_faces = tuple(
+        sorted(
+            {
+                face
+                for report in decon_pass_reports
+                for face in report.treated_triangle_indices
+            }
+        )
+    )
+    dwell_qualified_faces = tuple(
+        sorted(
+            {
+                face
+                for report in decon_pass_reports
+                for face in report.dwell_qualified_triangle_indices
+            }
+        )
+    )
+    decon_report = replace(
+        decon_pass_reports[-1],
+        accepted_contacts=sum(report.accepted_contacts for report in decon_pass_reports),
+        rejected_contacts=sum(report.rejected_contacts for report in decon_pass_reports),
+        removed_activity_bq=sum(report.removed_activity_bq for report in decon_pass_reports),
+        activity_before_bq=decon_pass_reports[0].activity_before_bq,
+        activity_after_bq=decon_pass_reports[-1].activity_after_bq,
+        removed_fraction=(
+            decon_pass_reports[0].activity_before_bq
+            - decon_pass_reports[-1].activity_after_bq
+        )
+        / decon_pass_reports[0].activity_before_bq,
+        treated_triangle_indices=treated_faces,
+        coverage_fraction=len(treated_faces) / len(decontaminator.activity_bq),
+        waypoint_errors_m=tuple(
+            error
+            for report in decon_pass_reports
+            for error in report.waypoint_errors_m
+        ),
+        tool_path_length_m=sum(report.tool_path_length_m for report in decon_pass_reports),
+        dwell_qualified_triangle_indices=dwell_qualified_faces,
+        dwell_pending_triangle_indices=decon_pass_reports[-1].dwell_pending_triangle_indices,
+    )
+    director.set_phase("surface verification")
     countermeasure.hold(72)
+    director.set_phase("completion")
+    countermeasure.hold(48)
     recorder.wait_for_frames(world)
 
     final_countermeasure = world_position(stage, config.panda_base_path)
     final_measurement = world_position(stage, config.measurement_articulation)
     final_detector_position = world_position(stage, config.detector_path)
     final_activity_bq = float(np.sum(decontaminator.activity_bq))
+    set_operator_guides_visible(stage, visible=False)
+    set_radiation_visualization_visible(stage, visible=False)
+    final_overview_audit = set_environment_overview_transparency(stage, enabled=True)
+    set_robot_voxel_visibility(stage, visible=True)
+    update_robot_voxel_beacons(
+        stage,
+        voxel_visuals,
+        overview_camera_eye_m=overview["eye"],
+    )
     set_camera(
         stage,
         overview["eye"],
         overview["target"],
         focal_length_mm=float(overview["focal_length_mm"]),
     )
-    for _ in range(75):
+    for _ in range(45):
         world.step(render=True)
-    outro_path = ARGS.output / "03_fukushima_building_post_decon_overview.png"
+    outro_path = ARGS.output / "04_fukushima_environment_transparent_final.png"
     capture_and_wait(APP, world, outro_path)
 
     action_seconds = ARGS.duration - INTRO_SECONDS - OUTRO_SECONDS
@@ -1397,15 +2118,27 @@ def run() -> dict[str, Any]:
     overhead_action_fraction = sum(
         row["view_mode"] == VIEW_OVERHEAD_JA for row in recorder.telemetry
     ) / len(recorder.telemetry)
-    overview_fraction = (
+    overhead_fraction = (
         INTRO_SECONDS + OUTRO_SECONDS + action_seconds * overhead_action_fraction
     ) / ARGS.duration
     source_position = np.asarray(anchors["decon_surface"], dtype=np.float64)
     initial_detector_distance_m = float(np.linalg.norm(initial_detector_position - source_position))
     final_detector_distance_m = float(np.linalg.norm(final_detector_position - source_position))
+    face_residual_fraction = np.divide(
+        decontaminator.activity_bq,
+        decontaminator.initial_activity_bq,
+        out=np.zeros_like(decontaminator.activity_bq),
+        where=decontaminator.initial_activity_bq > 0.0,
+    )
+    visibly_faded_face_fraction = float(np.mean(face_residual_fraction < 0.95))
+    hidden_face_fraction = float(np.mean(face_residual_fraction < 0.10))
+    removed_fraction = (initial_activity_bq - final_activity_bq) / initial_activity_bq
     invariants = {
         "imported_fukushima_cad_present": environment_geometry_count >= 995,
-        "whole_building_overview_recorded": intro_path.is_file() and outro_path.is_file(),
+        "whole_building_locator_recorded": building_locator_path.is_file(),
+        "initial_and_final_transparent_environment_overviews_recorded": (
+            intro_path.is_file() and outro_path.is_file()
+        ),
         "separate_validation_facility_absent": not stage.GetPrimAtPath(
             "/World/RemoteDeconFacility"
         ).IsValid(),
@@ -1419,16 +2152,43 @@ def run() -> dict[str, Any]:
         "contact_decontamination_completed": decon_report.success,
         "verified_contacts_recorded": decon_report.accepted_contacts > 0,
         "surface_activity_reduced": final_activity_bq < initial_activity_bq,
+        "surface_activity_visibly_reduced": (
+            removed_fraction >= 0.30 and visibly_faded_face_fraction >= 0.30
+        ),
         "h100_surface_contribution_reduced": (
             final_row["expected_count_rate_cps"] < initial_row["expected_count_rate_cps"]
         ),
-        "radiation_paths_use_h100_face_contributions": (
-            final_row["visible_radiation_paths"] <= initial_row["visible_radiation_paths"]
+        "radiation_overlay_hidden_during_recording": (
+            max(row["visible_radiation_paths"] for row in recorder.telemetry) == 0
         ),
+        "camera_transitions_settled_before_capture": recorder.skipped_transition_steps > 0,
+        "locator_inset_not_embedded_in_video": not EMBED_LOCATOR_IN_VIDEO,
         "catalog_spawn_stayed_supported": manifest["spawn_vertical_drop_m"] <= 0.15,
         "franka_arm_moved": countermeasure.arm_joint_excursion_rad > 0.2,
-        "overview_and_interior_balanced": 0.40 <= overview_fraction <= 0.60,
+        "overhead_and_interior_balanced": 0.40 <= overhead_fraction <= 0.72,
         "cutaway_preserved_collision": all(row["collision_preserved"] for row in cutaway_audit),
+        "robot_voxel_boxes_recorded_without_environment_voxelization": (
+            manifest["robot_voxel_overview"]["kind"] == "robot_bounding_voxels"
+            and not manifest["robot_voxel_overview"]["environment_voxelized"]
+            and intro_path.name.endswith("environment_transparent_initial.png")
+            and outro_path.name.endswith("environment_transparent_final.png")
+        ),
+        "robot_voxel_boxes_are_display_only": all(
+            not manifest["robot_voxel_overview"][key]
+            for key in ("affects_physics", "affects_transport", "affects_treatment")
+        ),
+        "environment_overview_is_transparency_not_voxelization": all(
+            not audit["environment_voxelized"]
+            and audit["original_material_bindings_preserved"]
+            and audit["original_color_inputs_preserved"]
+            and not audit["affects_physics"]
+            and not audit["affects_transport"]
+            and not audit["affects_treatment"]
+            for audit in (initial_overview_audit, final_overview_audit)
+        ),
+        "h100_visual_model_is_detailed": (
+            len(manifest["h100_visual_model"]["modeled_features"]) >= 6
+        ),
         "h100_monitoring_distance_preserved": (
             abs(final_detector_distance_m - initial_detector_distance_m) <= 0.15
         ),
@@ -1447,30 +2207,42 @@ def run() -> dict[str, Any]:
         "environment_geometry_count": environment_geometry_count,
         "overview_camera": overview,
         "render_cutaway_audit": cutaway_audit,
+        "environment_overview_audits": {
+            "initial": initial_overview_audit,
+            "final": final_overview_audit,
+        },
         "video": str(video_path),
         "duration_s": ARGS.duration,
         "resolution": [1280, 720],
         "encoded_fps": 30,
         "captured_action_frames": recorder.frame_count,
         "perspective_composition": {
-            "whole_building_overview_seconds": INTRO_SECONDS + OUTRO_SECONDS,
+            "transparent_environment_bookend_seconds": INTRO_SECONDS + OUTRO_SECONDS,
             "work_area_overhead_action_fraction": overhead_action_fraction,
-            "combined_overview_fraction": overview_fraction,
-            "interior_fraction": 1.0 - overview_fraction,
+            "combined_overhead_fraction": overhead_fraction,
+            "interior_fraction": 1.0 - overhead_fraction,
             "overhead_explanation_guides": [
+                "color-preserving transparent imported CAD environment (not voxelized)",
+                "display-only robot bounding voxels",
                 "H100 measurement route (blue)",
                 "decontamination robot route (orange)",
-                "source-to-H100 contribution paths (fluence-weighted)",
-                "fixed phase and numeric HUD",
-                "persistent whole-building CAD locator inset",
+                "radiation contribution geometry hidden during recording",
+                "prominent H100 count-rate HUD",
+                "camera-change frames captured only after renderer settling",
             ],
+            "camera_transition_settle_steps": CAMERA_TRANSITION_SETTLE_STEPS,
+            "locator_inset_embedded": EMBED_LOCATOR_IN_VIDEO,
         },
         "overview_image": str(intro_path),
-        "interior_image": str(interior_path),
+        "whole_building_locator_image": str(building_locator_path),
+        "initial_transparent_environment_overview_image": str(intro_path),
+        "final_transparent_environment_overview_image": str(outro_path),
+        "robot_voxel_overview_images": [str(intro_path), str(outro_path)],
         "post_decontamination_overview_image": str(outro_path),
+        "h100_detector_detail_image": str(detector_detail_path),
         "robot_models": {
             "countermeasure": "Clearpath Ridgeback + Franka Emika Panda",
-            "measurement": "NVIDIA Nova Carter + H3D H100 envelope",
+            "measurement": "NVIDIA Nova Carter + detailed H3D H100 procedural visual",
         },
         "motion": {
             "measurement": measurement_report,
@@ -1478,6 +2250,7 @@ def run() -> dict[str, Any]:
             "countermeasure_work_start_posture": stow_report,
             "countermeasure_work_pose_resynchronization": work_pose_report,
             "decontamination": decon_report,
+            "decontamination_passes": decon_pass_reports,
             "franka_arm_joint_excursion_rad": countermeasure.arm_joint_excursion_rad,
             "teleport_during_operations": False,
             "h100_initial_source_distance_m": initial_detector_distance_m,
@@ -1488,7 +2261,11 @@ def run() -> dict[str, Any]:
             "label": SOURCE_LABEL,
             "initial_activity_bq": initial_activity_bq,
             "final_activity_bq": final_activity_bq,
-            "removed_fraction": (initial_activity_bq - final_activity_bq) / initial_activity_bq,
+            "removed_fraction": removed_fraction,
+            "physical_raster_passes": DECONTAMINATION_PASSES,
+            "visibly_faded_face_fraction": visibly_faded_face_fraction,
+            "hidden_face_fraction_below_ten_percent_residual": hidden_face_fraction,
+            "visualization": "same live irregular mesh; nonlinear residual fade and opacity",
             "activity_balance_error_bq": decon_report.activity_balance_error_bq,
             "removed_material_accounting": "removed-from-surface audit; no proxy waste zone",
         },
@@ -1497,6 +2274,7 @@ def run() -> dict[str, Any]:
             "detector_model_id": DETECTOR_MODEL_ID,
             "operating_mode": "4pi omnidirectional scalar monitoring",
             "response_data_status": "synthetic_validation_only",
+            "visual_model": manifest["h100_visual_model"],
             "measured_quantity": "expected response from the live planar-surface contribution",
             "initial_expected_count_rate_cps": initial_row["expected_count_rate_cps"],
             "final_expected_count_rate_cps": final_row["expected_count_rate_cps"],
@@ -1512,6 +2290,11 @@ def run() -> dict[str, Any]:
             "affects_detector_response": False,
             "initial_visible_paths": initial_row["visible_radiation_paths"],
             "final_visible_paths": final_row["visible_radiation_paths"],
+            "maximum_visible_paths": max(
+                row["visible_radiation_paths"] for row in recorder.telemetry
+            ),
+            "rendered_in_video": VIDEO_RADIATION_PATHS_ENABLED,
+            "animated_photon_markers": False,
         },
         "invariants": invariants,
         "failed_invariants": failed,

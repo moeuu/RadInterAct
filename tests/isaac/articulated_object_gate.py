@@ -52,6 +52,7 @@ def main() -> int:
         from isaacsim.core.prims import SingleArticulation
         from radcounter.isaac.planning import (
             IsaacActionCandidateGenerator,
+            IsaacSceneFeasibilityProbe,
             SceneCandidateConfig,
         )
         from radcounter.isaac.robot import (
@@ -96,7 +97,7 @@ def main() -> int:
         )
         world = World(stage_units_in_meters=1.0, physics_dt=1.0 / 60.0)
         articulation = world.scene.add(
-            SingleArticulation(config.countermeasure_root, name="object_gate_franka")
+            SingleArticulation(config.countermeasure_articulation, name="object_gate_franka")
         )
         world.reset()
         for _ in range(90):
@@ -107,6 +108,16 @@ def main() -> int:
             config=config,
             articulation=articulation,
         )
+        planning_config = SceneCandidateConfig(
+            countermeasure_pose_path=config.panda_base_path,
+            measurement_pose_path=config.measurement_articulation,
+            end_effector_offset_m=(0.72, 0.0, 0.0),
+            decon_end_effector_offset_m=(0.90, 0.0, 0.0),
+            manipulator_workspace_m=0.95,
+            mobile_clearance_m=0.55,
+        )
+        probe = IsaacSceneFeasibilityProbe(stage, planning_config)
+        base_path = config.countermeasure_root + "/base_link"
         audit = {}
         for object_path in (
             "/World/HiddenContaminatedDrum",
@@ -118,7 +129,18 @@ def main() -> int:
             root = _position(stage, object_path)
             stow = controller.stow_arm()
             assert stow.success, stow
-            assert controller.move_base((grasp[0] - 0.90, grasp[1], 0.0))
+            start = _position(stage, base_path)
+            standoff = float(target.GetAttribute("rad:manipulation:baseStandOffM").Get())
+            pickup = np.asarray((grasp[0] - standoff, grasp[1], start[2]))
+            probe.invalidate_collision_cache()
+            route = probe.plan_mobile_route(
+                start, pickup, moving_robot_path=config.countermeasure_root
+            )
+            assert route is not None, (object_path, start, pickup)
+            transit = controller.navigate_route(route, final_yaw_rad=0.0)
+            assert transit.success, transit
+            transit_displacement_m = float(np.linalg.norm(_position(stage, object_path) - root))
+            assert transit_displacement_m <= 0.035, (object_path, transit_displacement_m)
             approach = controller.move_hand(
                 grasp + np.asarray((0.0, 0.0, 0.14)),
                 tolerance_m=0.025,
@@ -129,6 +151,8 @@ def main() -> int:
                 "root_m": root.tolist(),
                 "grasp_m": grasp.tolist(),
                 "approach": approach,
+                "base_route_m": [point.tolist() for point in route],
+                "transit_displacement_m": transit_displacement_m,
                 "approach_displacement_m": approach_displacement_m,
             }
             assert approach.success, audit[object_path]
@@ -148,14 +172,7 @@ def main() -> int:
             stage,
             simulation,
             controller=controller,
-            config=SceneCandidateConfig(
-                countermeasure_pose_path=config.panda_base_path,
-                measurement_pose_path=config.measurement_articulation,
-                end_effector_offset_m=(0.72, 0.0, 0.0),
-                decon_end_effector_offset_m=(0.90, 0.0, 0.0),
-                manipulator_workspace_m=0.95,
-                mobile_clearance_m=0.55,
-            ),
+            config=planning_config,
         )
         belief = BeliefState(
             (config.decon_surface_path,),

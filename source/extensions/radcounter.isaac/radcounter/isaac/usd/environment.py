@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import fnmatch
+import math
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from radcounter.core.environment.geometry import normalization_matrix
 from radcounter.core.environment.models import (
@@ -12,6 +15,7 @@ from radcounter.core.environment.models import (
     CollisionApproximation,
     CoordinateDefaults,
     EnvironmentImportConfig,
+    EnvironmentImportResult,
     EnvironmentScene,
 )
 
@@ -59,6 +63,12 @@ def _usd_row_matrix_values(matrix: Any) -> tuple[tuple[float, ...], ...]:
 
 class EnvironmentUsdWriter:
     """Create a stable generated stage while preserving the source as immutable input."""
+
+    def write_import(self, result: EnvironmentImportResult) -> Path:
+        # Native CAD may contain millions of local point overrides. Keep
+        # them as binary arrays, while preserving references to the source.
+        name = "environment.usdc" if result.scene.native_stage_uri else "environment.usda"
+        return self.write(result.scene, result.output_directory / name)
 
     def write(self, scene: EnvironmentScene, output_path: str | Path) -> Path:
         gf, sdf, tf, usd, usd_geom, usd_physics, vt = _pxr_modules()
@@ -148,7 +158,8 @@ class EnvironmentUsdWriter:
         usd_geom: Any,
         usd_physics: Any,
     ) -> None:
-        del tf
+        from pxr import Vt
+
         source_path = Path(scene.native_stage_uri or "").resolve()
         source_stage = usd.Stage.Open(str(source_path))
         if source_stage is None:
@@ -175,6 +186,11 @@ class EnvironmentUsdWriter:
         for row, values in enumerate(_usd_row_matrix_values(matrix)):
             gf_matrix.SetRow(row, gf.Vec4d(*values))
         usd_geom.Xformable(root).AddTransformOp().Set(gf_matrix)
+        # PhysX cooks the unscaled local mesh before applying its transform.
+        # A 1 m CAD edge in mm otherwise enters cooking as a 1000-unit edge.
+        # A binary scale and its reciprocal preserve float32 points exactly.
+        unit = float(np.linalg.norm(matrix[:3, 0]))
+        factor = 2.0 ** round(-math.log2(unit))
         for prim in stage.Traverse():
             if prim == root or not prim.IsA(usd_geom.Gprim):
                 continue
@@ -186,4 +202,31 @@ class EnvironmentUsdWriter:
                 "solid"
             )
             if prim.IsA(usd_geom.Mesh):
+                if (
+                    factor > 1
+                    and config.collision.enabled
+                    and config.collision.approximation == CollisionApproximation.TRIANGLE_MESH
+                ):
+                    mesh = usd_geom.Mesh(prim)
+                    points, extent = mesh.GetPointsAttr(), mesh.GetExtentAttr()
+                    # Scale only static leaf geometry. Child transforms and
+                    # animated coordinates must keep their authored frames.
+                    if (
+                        not points.GetNumTimeSamples()
+                        and not extent.GetNumTimeSamples()
+                        and not prim.HasAPI(usd_physics.RigidBodyAPI)
+                        and all(c.IsA(usd_geom.Subset) for c in prim.GetChildren())
+                        and not mesh.GetVelocitiesAttr().HasAuthoredValue()
+                        and not prim.HasRelationship("skel:skeleton")
+                        and not prim.HasAttribute("xformOp:scale:metricCooking")
+                    ):
+                        vertices = points.Get()
+                        bounds = extent.Get()
+                        if vertices and len(vertices):
+                            points.Set(Vt.Vec3fArray.FromNumpy(np.asarray(vertices) / factor))
+                            if bounds is not None:
+                                extent.Set(Vt.Vec3fArray.FromNumpy(np.asarray(bounds) / factor))
+                            mesh.AddScaleOp(usd_geom.XformOp.PrecisionDouble, "metricCooking").Set(
+                                gf.Vec3d(factor)
+                            )
                 self._apply_collision(prim, config, usd_physics)

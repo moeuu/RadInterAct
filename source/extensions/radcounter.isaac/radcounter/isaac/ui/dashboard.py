@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import math
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,15 @@ from radcounter.core.natural_language import (
     CommandName,
     CommandStep,
     normalize_operator_instruction,
+)
+from radcounter.core.robot_monitoring import (
+    activity_estimate_text,
+    archived_observations,
+    count_decision_text,
+    count_result_text,
+    observed_counter_text,
+    photon_model_text,
+    target_name,
 )
 from radcounter.core.system_profiles import (
     default_catalog_path,
@@ -67,6 +75,7 @@ class RadCounterDashboard:
         self.root = Path(__file__).resolve().parents[6]
         self.stage_path = self.root / "assets/environments/radcounter_vertical_slice.usda"
         self.config_path = self.root / "configs/scenarios/vertical_slice.runtime.json"
+        self._photon_options: dict[str, Any] = {"photon_transport": "multiple_scatter"}
         self._system_display_name = "vertical slice"
         self._compose_default_scene = True
         self.artifact_path = self.root / "artifacts/ui/latest_measurement.json"
@@ -76,6 +85,9 @@ class RadCounterDashboard:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._status = ui.SimpleStringModel("Load the vertical-slice scene to begin.")
         self._measurement = ui.SimpleStringModel("No measurement")
+        self._counter_summary = ui.SimpleStringModel("Waiting for an observation")
+        self._fit_summary = ui.SimpleStringModel("")
+        self._temporarily_hidden = []
         self._sources = ui.SimpleStringModel("Estimator-visible sources: 0")
         self._revisions = ui.SimpleStringModel("No radiation runtime")
         self._duration = ui.SimpleFloatModel(2.0)
@@ -85,7 +97,7 @@ class RadCounterDashboard:
         self._show_truth = ui.SimpleBoolModel(False)
         self._show_estimate = ui.SimpleBoolModel(True)
         self._show_uncertainty = ui.SimpleBoolModel(True)
-        self._show_residual = ui.SimpleBoolModel(True)
+        self._show_residual = ui.SimpleBoolModel(False)
         self._show_action = ui.SimpleBoolModel(True)
         self._estimate = ui.SimpleStringModel("No estimator result supplied")
         self._residual = ui.SimpleStringModel("No verification residual supplied")
@@ -120,10 +132,9 @@ class RadCounterDashboard:
         self._command_status = ui.SimpleStringModel(
             "Local command model starts when the first instruction is submitted."
         )
-        self._command_preview = ui.SimpleStringModel(
-            "Example: Move to the protected area and measure for 2 seconds."
-        )
+        self._command_preview = ui.SimpleStringModel("")
         self._workflow_services: Any | None = None
+        self._pending_observation = ()
         self._workflow_belief: Any | None = None
         self._command_candidates: dict[str, Any] = {}
         self._physical_command_queue: list[
@@ -137,6 +148,7 @@ class RadCounterDashboard:
             audit_path=self.root / "artifacts/ui/natural_language_commands.jsonl",
         )
         self._robot_monitor = RobotMonitorOverlay(ext_id)
+        self._robot_monitor.on_camera_change = self._show_estimate_layers
         self._robot_monitor.set_robot_list_changed_callback(self._rebuild_robot_list)
         self._robot_monitor.configure(self._active_system_selection)
         self._window = ui.Window(
@@ -148,131 +160,151 @@ class RadCounterDashboard:
         self._window.frame.set_build_fn(self._build)
         self._window.deferred_dock_in("Stage", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
 
-    def _operator_style(self, **properties: object) -> dict[str, object]:
-        return properties
-
     def _build(self) -> None:
-        with ui.ScrollingFrame(
-            horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
-        ):
-            self._build_content()
+        self._label_subscriptions.clear()
+        self._system_controls.clear()
+        with ui.VStack(spacing=8):
+            with ui.HStack(height=32, spacing=8):
+                self._load_scene_button = ui.Button(
+                    "Load scene" if self._compose_default_scene else "Reload scene",
+                    tooltip=self._system_display_name,
+                    clicked_fn=lambda: self._schedule(self._load_scene()),
+                )
+                self._timeline_button = ui.Button(
+                    "Play / pause",
+                    identifier="radinteract-timeline-toggle",
+                    clicked_fn=self._toggle_timeline,
+                )
+            _bound_label(
+                self._status,
+                self._label_subscriptions,
+                identifier="radinteract-status",
+                word_wrap=True,
+                elided_text=True,
+                height=36,
+                style={"font_size": 12, "color": 0xFFD3D7DC},
+            )
+            _bound_label(
+                self._counter_summary,
+                self._label_subscriptions,
+                identifier="radinteract-counter-summary",
+                height=80,
+                word_wrap=True,
+                style={"font_size": 15, "color": 0xFFFFDE8B},
+            )
+            fit = _bound_label(
+                self._fit_summary,
+                self._label_subscriptions,
+                identifier="radinteract-source-estimate",
+                visible=bool(self._fit_summary.get_value_as_string()),
+                height=64,
+                word_wrap=True,
+                style={"font_size": 14, "color": 0xFFB8EFB8},
+            )
+            self._label_subscriptions.append(
+                self._fit_summary.subscribe_value_changed_fn(
+                    lambda m: setattr(fit, "visible", bool(m.get_value_as_string()))
+                )
+            )
+            ui.Separator(height=4)
+            with ui.ScrollingFrame(
+                horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
+            ):
+                self._build_content()
 
     def _build_content(self) -> None:
-        with ui.VStack(spacing=10, height=0):
-            ui.Label("RADCOUNTER / OPERATIONS", style={"font_size": 18, "color": 0xFFE3B341})
+        with ui.VStack(spacing=8, height=0):
             ui.Label(
-                "Measurement -> intervention -> verification",
-                style={"font_size": 12, "color": 0xFF9FA6AD},
+                "Robot command (English)",
+                style={"font_size": 12, "color": 0xFFE3B341},
             )
-            ui.Separator(height=4)
-            self._build_robot_monitor_controls()
-            ui.Separator(height=4)
-            ui.Label(
-                "NATURAL LANGUAGE COMMAND / ROBOT LLM",
-                style={"font_size": 11, "color": 0xFFE3B341},
-            )
-            ui.Label(
-                "Describe the robot task in English. Change the environment, robot, "
-                "and detector with the selectors below.",
-                word_wrap=True,
-                style=self._operator_style(font_size=12, color=0xFFB8BDC3),
-            )
-            ui.StringField(
+            self._command_field = ui.StringField(
                 self._command_input,
-                height=46,
-                style=self._operator_style(font_size=14),
+                multiline=True,
+                height=48,
+                tooltip="Example: Move to the protected area and measure for 2 seconds.",
+                style={"font_size": 14},
+            )
+            self._label_subscriptions.append(
+                self._command_input.subscribe_value_changed_fn(self._on_command_input_changed)
             )
             with ui.HStack(height=34, spacing=8):
                 self._command_run_button = ui.Button(
                     "1. Interpret",
-                    width=150,
                     clicked_fn=self._submit_natural_language,
-                    style=self._operator_style(font_size=12),
+                    style={"font_size": 12},
                 )
                 self._command_confirm_button = ui.Button(
                     "2. Confirm & run",
-                    width=250,
                     clicked_fn=self._confirm_natural_language,
-                    style=self._operator_style(
-                        font_size=12,
-                        background_color=0xFFE3B341,
-                        color=0xFF181B1F,
-                    ),
+                    style={"font_size": 12},
                 )
                 self._command_cancel_button = ui.Button(
                     "Cancel",
-                    width=80,
+                    width=60,
                     clicked_fn=self._cancel_natural_language,
                 )
-            self._command_confirm_button.enabled = False
-            self._command_cancel_button.enabled = False
+            self._set_command_busy(self._natural_language.busy)
             _bound_label(
                 self._command_status,
                 self._label_subscriptions,
                 word_wrap=True,
-                height=62,
-                style=self._operator_style(font_size=12),
+                height=0,
+                style={"font_size": 12},
             )
-            _bound_label(
-                self._command_preview,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=90,
-                style=self._operator_style(font_size=12, color=0xFFD3D7DC),
+            self._command_plan_scroll = ui.ScrollingFrame(
+                height=96,
+                horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
+                identifier="radinteract-command-plan",
+                visible=bool(self._command_preview.get_value_as_string()),
             )
-            ui.Separator(height=4)
-            self._build_system_selector()
-            ui.Separator(height=4)
-            with ui.HStack(height=34, spacing=8):
-                self._load_scene_button = ui.Button(
-                    "Load vertical slice",
-                    clicked_fn=lambda: self._schedule(self._load_scene()),
+            with self._command_plan_scroll:
+                _bound_label(
+                    self._command_preview,
+                    self._label_subscriptions,
+                    word_wrap=True,
+                    height=0,
+                    style={"font_size": 12, "color": 0xFFD3D7DC},
                 )
-                ui.Button("Play / Pause", clicked_fn=self._toggle_timeline)
-            with ui.HStack(height=34, spacing=8):
-                ui.Button("Initialize radiation", clicked_fn=self._initialize_runtime)
-                ui.Button("Sync USD -> Embree", clicked_fn=self._synchronize)
-            ui.Label("STATUS", style={"font_size": 11, "color": 0xFF6CB6FF})
-            _bound_label(
-                self._status,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=52,
+            plan = self._command_plan_scroll
+            self._label_subscriptions.append(
+                self._command_preview.subscribe_value_changed_fn(
+                    lambda model: setattr(plan, "visible", bool(model.get_value_as_string()))
+                )
             )
-            _bound_label(self._sources, self._label_subscriptions, word_wrap=True)
-            _bound_label(self._revisions, self._label_subscriptions, word_wrap=True)
             ui.Separator(height=4)
-            ui.Label("SOURCE AUTHORING", style={"font_size": 11, "color": 0xFF6CB6FF})
-            with ui.HStack(height=28, spacing=8):
-                ui.Label("USD prim", width=86)
-                ui.StringField(self._source_path)
-            with ui.HStack(height=28, spacing=8):
-                ui.Label("Activity [Bq]", width=86)
-                ui.FloatDrag(self._source_activity, min=0.0, max=1.0e12, step=1.0e5)
-            with ui.HStack(height=28, spacing=8):
-                ui.CheckBox(self._truth_authoring, width=20)
-                ui.Label("Allow explicit Truth-source authoring", word_wrap=True)
-            ui.Button("Apply source activity", height=32, clicked_fn=self._apply_source_activity)
+            self._build_robot_monitor_controls()
+            with (
+                ui.CollapsableFrame(
+                    "SYSTEM CONFIGURATION",
+                    collapsed=True,
+                    height=0,
+                    identifier="radinteract-system-configuration",
+                ),
+                ui.VStack(spacing=6, height=0),
+            ):
+                self._build_system_selector()
+                with ui.HStack(height=32, spacing=8):
+                    ui.Button("Initialize radiation", clicked_fn=self._initialize_runtime)
+                    ui.Button("Sync scene", clicked_fn=self._synchronize)
+                _bound_label(self._sources, self._label_subscriptions, word_wrap=True)
+                _bound_label(self._revisions, self._label_subscriptions, word_wrap=True)
             ui.Separator(height=4)
             ui.Label("MEASUREMENT", style={"font_size": 11, "color": 0xFF6CB6FF})
             with ui.HStack(height=28, spacing=8):
-                ui.Label("Integration [s]", width=110)
+                ui.Label("Manual window [s]", width=142)
                 ui.FloatDrag(self._duration, min=0.05, max=120.0, step=0.25)
             with ui.HStack(height=34, spacing=8):
                 ui.Button("Measure stations", clicked_fn=self._measure)
                 ui.Button("Render dose proxy", clicked_fn=self._render_dose_map)
-            _bound_label(
-                self._measurement,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=150,
-            )
+            _bound_label(self._measurement, self._label_subscriptions, word_wrap=True, height=0)
+            ui.Button("Export latest measurement", height=32, clicked_fn=self._export_measurement)
             ui.Separator(height=4)
             ui.Label("ESTIMATION", style={"font_size": 11, "color": 0xFF6CB6FF})
             ui.Label(
                 "Uses the estimator bound to the current workflow and public measurements.",
                 word_wrap=True,
-                style=self._operator_style(font_size=11, color=0xFFB8BDC3),
+                style={"font_size": 11, "color": 0xFFB8BDC3},
             )
             ui.Button(
                 "Run / update source estimate",
@@ -284,6 +316,11 @@ class RadCounterDashboard:
             with ui.HStack(height=28, spacing=8):
                 ui.Label("Candidate ID", width=100)
                 ui.StringField(self._candidate_id)
+            self._label_subscriptions.append(
+                self._candidate_id.subscribe_value_changed_fn(
+                    lambda _model: self._candidate_confirmation.set_value(False)
+                )
+            )
             with ui.HStack(height=32, spacing=8):
                 ui.Button("Refresh", clicked_fn=self._select_first_candidate)
                 ui.Button(
@@ -298,14 +335,41 @@ class RadCounterDashboard:
                 height=32,
                 clicked_fn=lambda: self._schedule(self._execute_selected_candidate()),
             )
-            ui.Separator(height=4)
-            ui.Label("VISUALIZATION", style={"font_size": 11, "color": 0xFF6CB6FF})
+            with ui.CollapsableFrame("WORKFLOW OUTPUT", collapsed=True, height=0):
+                self._build_workflow_output()
+            with ui.CollapsableFrame("SOURCE AUTHORING", collapsed=True, height=0):
+                self._build_source_authoring()
+            with ui.CollapsableFrame("VISUALIZATION", collapsed=True, height=0):
+                self._build_visualization_controls()
+            with ui.CollapsableFrame("EXPERIMENT", collapsed=True, height=0):
+                self._build_experiment_controls()
+            ui.Label(
+                "Synthetic attenuation data for validation only",
+                word_wrap=True,
+                style={"font_size": 11, "color": 0xFFDD7A6B},
+            )
+
+    def _build_source_authoring(self) -> None:
+        with ui.VStack(spacing=6, height=0):
+            with ui.HStack(height=28, spacing=8):
+                ui.Label("USD prim", width=86)
+                ui.StringField(self._source_path)
+            with ui.HStack(height=28, spacing=8):
+                ui.Label("Activity [Bq]", width=86)
+                ui.FloatDrag(self._source_activity, min=0.0, max=1.0e12, step=1.0e5)
+            with ui.HStack(height=28, spacing=8):
+                ui.CheckBox(self._truth_authoring, width=20)
+                ui.Label("Allow explicit Truth-source authoring", word_wrap=True)
+            ui.Button("Apply source activity", height=32, clicked_fn=self._apply_source_activity)
+
+    def _build_visualization_controls(self) -> None:
+        with ui.VStack(spacing=6, height=0):
             for model, label in (
                 (self._show_estimate, "Estimated sources"),
-                (self._show_uncertainty, "Source uncertainty"),
+                (self._show_uncertainty, "Relative activity SD bars or position SD rings"),
                 (self._show_residual, "Predicted / observed / normalized residual"),
                 (self._show_action, "Action route and target annotations"),
-                (self._show_truth, "Truth sources (requires authoring consent above)"),
+                (self._show_truth, "Truth sources (requires consent under Source Authoring)"),
             ):
                 with ui.HStack(height=24, spacing=8):
                     ui.CheckBox(model, width=20)
@@ -322,42 +386,25 @@ class RadCounterDashboard:
                 ui.Label("Ray detector", width=86)
                 ui.StringField(self._ray_detector_path)
             ui.Button("Inspect material path", height=30, clicked_fn=self._render_selected_ray)
-            _bound_label(
-                self._ray_debug,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=54,
-            )
-            ui.Separator(height=4)
-            ui.Label("WORKFLOW OUTPUT", style={"font_size": 11, "color": 0xFF6CB6FF})
-            ui.Label("ESTIMATE", style={"font_size": 10, "color": 0xFF9FA6AD})
-            _bound_label(
-                self._estimate,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=54,
-            )
-            ui.Label("RESIDUAL", style={"font_size": 10, "color": 0xFF9FA6AD})
-            _bound_label(
-                self._residual,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=64,
-            )
-            ui.Label("PLAN", style={"font_size": 10, "color": 0xFF9FA6AD})
-            _bound_label(
-                self._plan,
-                self._label_subscriptions,
-                word_wrap=True,
-                height=64,
-            )
+            _bound_label(self._ray_debug, self._label_subscriptions, word_wrap=True, height=0)
+
+    def _build_workflow_output(self) -> None:
+        with ui.VStack(spacing=6, height=0):
+            for heading, model in (
+                ("ESTIMATE", self._estimate),
+                ("RESIDUAL", self._residual),
+                ("PLAN", self._plan),
+            ):
+                ui.Label(heading, style={"font_size": 10, "color": 0xFF9FA6AD})
+                _bound_label(model, self._label_subscriptions, word_wrap=True, height=0)
             ui.Button(
                 "Load latest workflow artifact",
                 height=32,
                 clicked_fn=self._load_workflow_artifact,
             )
-            ui.Separator(height=4)
-            ui.Label("EXPERIMENT", style={"font_size": 11, "color": 0xFF6CB6FF})
+
+    def _build_experiment_controls(self) -> None:
+        with ui.VStack(spacing=6, height=0):
             with ui.HStack(height=28, spacing=8):
                 ui.Label("Baseline", width=86)
                 ui.StringField(self._experiment_baseline)
@@ -369,38 +416,18 @@ class RadCounterDashboard:
                 height=32,
                 clicked_fn=self._save_evaluation_snapshot,
             )
-            ui.Separator(height=4)
-            ui.Label("COUNTERMEASURE EXECUTION", style={"font_size": 11, "color": 0xFF6CB6FF})
-            ui.Label(
-                "Physical actions are accepted through /radcounter/execute_robot_task. "
-                "The dashboard never teleports a countermeasure object.",
-                word_wrap=True,
-                style={"font_size": 12, "color": 0xFFB8BDC3},
-            )
-            ui.Button("Export latest measurement", height=34, clicked_fn=self._export_measurement)
-            ui.Spacer(height=4)
-            ui.Label(
-                "Synthetic validation attenuation data - not calibrated for safety decisions",
-                word_wrap=True,
-                style={"font_size": 11, "color": 0xFFDD7A6B},
-            )
 
     def _build_robot_monitor_controls(self) -> None:
         ui.Label(
-            "ROBOT MONITOR",
-            style={"font_size": 11, "color": 0xFF6CB6FF},
-        )
-        ui.Label(
-            "Select View to follow a robot or Onboard for its camera. Manual camera "
-            "movement disables tracking.",
-            word_wrap=True,
-            style=self._operator_style(font_size=12, color=0xFFB8BDC3),
+            "Robot cameras",
+            style={"font_size": 12, "color": 0xFF6CB6FF},
         )
         with ui.HStack(height=30, spacing=8):
             ui.Button("Building overview", clicked_fn=self._robot_monitor.overview)
             ui.Button(
                 "Free camera",
                 clicked_fn=self._robot_monitor.stop_follow,
+                tooltip="Manual camera movement also stops automatic tracking.",
             )
         self._robot_list_frame = ui.Frame(height=0)
         self._robot_list_frame.set_build_fn(self._build_robot_rows)
@@ -410,7 +437,7 @@ class RadCounterDashboard:
         if not robots:
             ui.Label(
                 "The current configuration has no robots.",
-                style=self._operator_style(font_size=12, color=0xFF8E989F),
+                style={"font_size": 12, "color": 0xFF8E989F},
             )
             return
         with ui.VStack(spacing=4, height=0):
@@ -422,23 +449,24 @@ class RadCounterDashboard:
                         style={"background_color": (0xFFF4BD55 if active else 0xFF48545C)},
                     )
                     ui.Label(
-                        ("● " if active else "○ ") + robot.display_name,
-                        width=250,
-                        style=self._operator_style(
-                            font_size=12,
-                            color=0xFFF4E2B9 if active else 0xFFD2D8DC,
-                        ),
+                        robot.display_name,
+                        elided_text=True,
+                        tooltip=robot.display_name,
+                        style={
+                            "font_size": 12,
+                            "color": 0xFFF4E2B9 if active else 0xFFD2D8DC,
+                        },
                     )
                     ui.Button(
-                        "View",
-                        width=84,
+                        "Follow",
+                        width=60,
                         clicked_fn=lambda robot_id=robot.robot_id: self._robot_monitor.follow_robot(
                             robot_id
                         ),
                     )
                     ui.Button(
                         "Onboard",
-                        width=84,
+                        width=70,
                         clicked_fn=lambda robot_id=robot.robot_id: (
                             self._robot_monitor.onboard_robot(robot_id)
                         ),
@@ -474,13 +502,9 @@ class RadCounterDashboard:
     def _build_system_selector(self) -> None:
         selection = self._active_system_selection
         ui.Label(
-            "SYSTEM CONFIGURATION",
-            style={"font_size": 11, "color": 0xFF6CB6FF},
-        )
-        ui.Label(
             "Choose a preset or select the environment, robot, and detector independently.",
             word_wrap=True,
-            style=self._operator_style(font_size=12, color=0xFFB8BDC3),
+            style={"font_size": 12, "color": 0xFFB8BDC3},
         )
         rows = (
             (
@@ -532,11 +556,11 @@ class RadCounterDashboard:
             self._system_apply_button = ui.Button(
                 "Apply selected configuration",
                 clicked_fn=self._apply_system_selection,
-                style=self._operator_style(
-                    font_size=12,
-                    background_color=0xFF4F86C6,
-                    color=0xFFF6F8FA,
-                ),
+                style={
+                    "font_size": 12,
+                    "background_color": 0xFF4F86C6,
+                    "color": 0xFFF6F8FA,
+                },
             )
             ui.Button("Restore current", width=110, clicked_fn=self._restore_system_selection)
         _bound_label(
@@ -544,7 +568,7 @@ class RadCounterDashboard:
             self._label_subscriptions,
             word_wrap=True,
             height=48,
-            style=self._operator_style(font_size=11, color=0xFFD3D7DC),
+            style={"font_size": 11, "color": 0xFFD3D7DC},
         )
         self._update_system_preview()
 
@@ -696,11 +720,14 @@ class RadCounterDashboard:
                 result, error = await context.open_stage_async(str(stage_path))
                 if not result:
                     raise RuntimeError(f"stage load failed: {error}")
+                self._clear_scene_runtime()
                 composed = compose_selected_system(
                     context.get_stage(), selection, stage_path=stage_path
                 )
                 simulation = IsaacRadiationSimulation.from_config(
-                    context.get_stage(), composed.runtime_config_path
+                    context.get_stage(),
+                    composed.runtime_config_path,
+                    **self._profile_photon_options(selection),
                 )
                 self.configure_system_paths(
                     stage_path=composed.stage_path,
@@ -721,9 +748,11 @@ class RadCounterDashboard:
                     raise RuntimeError("default environment must be a local USD stage")
                 self.stage_path = source
                 self.config_path = selection.runtime_config_path
+                self._photon_options = self._profile_photon_options(selection)
                 self._system_display_name = selection.profile.display_name
                 self._compose_default_scene = True
-                self._load_scene_button.text = f"Reload {selection.profile.display_name}"
+                self._load_scene_button.text = "Reload scene"
+                self._load_scene_button.tooltip = selection.profile.display_name
                 await self._load_scene()
                 self._initialize_runtime()
                 if self.simulation is None:
@@ -753,10 +782,20 @@ class RadCounterDashboard:
         task.add_done_callback(self._tasks.discard)
 
     def _set_command_busy(self, busy: bool) -> None:
+        awaiting_confirmation = not busy and self._natural_language.pending is not None
+        self._command_field.enabled = not busy
         self._command_run_button.enabled = not busy
-        if busy:
-            self._command_confirm_button.enabled = False
-            self._command_cancel_button.enabled = False
+        self._command_confirm_button.enabled = awaiting_confirmation
+        self._command_cancel_button.enabled = awaiting_confirmation
+
+    def _profile_photon_options(self, selection: Any) -> dict[str, Any]:
+        """Retain operator settings when switching between compatible fixtures."""
+        return dict(self._photon_options) if selection.interactive_scatter_default else {}
+
+    def _photon_label(self) -> str:
+        if self.simulation is None:
+            return "Photon transport unavailable"
+        return photon_model_text(self.simulation.configuration)
 
     def configure_system_paths(
         self,
@@ -773,13 +812,20 @@ class RadCounterDashboard:
         self.config_path = Path(config_path).expanduser().resolve()
         self._system_display_name = display_name
         self._compose_default_scene = False
+        self._clear_scene_runtime()
         self.simulation = simulation
-        self._workflow_services = None
-        self._workflow_belief = None
-        self._command_candidates.clear()
+        self._photon_options = {}
+        if simulation is not None:
+            model = simulation.configuration.buildup_model
+            if model.model_name in ("multiple_scatter", "uncollided", "primary_only"):
+                self._photon_options["photon_transport"] = model.model_name
+            if model.model_name == "multiple_scatter":
+                self._photon_options["scatter_histories"] = model.histories
         if hasattr(self, "_load_scene_button"):
-            self._load_scene_button.text = f"Reload {display_name}"
+            self._load_scene_button.text = "Reload scene"
+            self._load_scene_button.tooltip = display_name
         self._status.set_value(f"Loaded {display_name}.")
+        self._measurement.set_value(self._photon_label())
         if selection is not None:
             if hasattr(self, "_profile_combo"):
                 self._sync_system_controls(selection)
@@ -796,7 +842,26 @@ class RadCounterDashboard:
                     f"{selection.robot_set.display_name} · "
                     f"{selection.detector_set.display_name}\n{readiness}"
                 )
-            self._robot_monitor.configure(selection)
+            self._robot_monitor.configure(selection, streaming_runtime=self._streaming_runtime())
+        else:
+            self._robot_monitor.bind_streaming(self._streaming_runtime())
+
+    def _streaming_runtime(self):
+        if self.simulation is None:
+            return None
+        return getattr(self.simulation.transport, "streaming_runtime", None)
+
+    def _clear_scene_runtime(self) -> None:
+        self._robot_monitor.bind_streaming(None)
+        self.simulation = None
+        self._workflow_services = None
+        self._workflow_belief = None
+        self._command_candidates.clear()
+        self._latest_records = ()
+        self._pending_observation = ()
+        self._measurement.set_value("No measurements yet.")
+        self._counter_summary.set_value("Waiting for an observation")
+        self._fit_summary.set_value("")
 
     @staticmethod
     def _format_command_plan(submission) -> str:
@@ -815,75 +880,66 @@ class RadCounterDashboard:
         return "\n".join(lines)
 
     @staticmethod
-    def _format_command_completion(submission: Any) -> str:
-        motions: list[Mapping[str, object]] = []
-        measurement_duration_s: float | None = None
-        returned_home = False
-        unmet_conditions: list[Mapping[str, object]] = []
-        for result in submission.results:
-            if not isinstance(result, Mapping):
-                continue
+    def _format_command_completion(results: Sequence[Mapping[str, object]]) -> str:
+        latest_per_step = {
+            result.get("workflow_step", index): result
+            for index, result in enumerate(results, start=1)
+        }
+        action_names = {
+            "measure": "Move to measurement station",
+            "decontaminate": "Decontamination",
+            "place_shield": "Shield placement",
+            "move_shield": "Shield repositioning",
+            "move_object": "Object relocation",
+            "remove_object": "Object removal",
+            "repair_action": "Countermeasure repair",
+        }
+        messages = []
+        for result in latest_per_step.values():
             completion = result.get("completion_condition")
-            if (
-                isinstance(completion, Mapping)
-                and completion.get("met") is False
-                and result.get("attempt") == result.get("max_attempts")
-            ):
-                unmet_conditions.append(completion)
-            command = result.get("command")
-            if command == CommandName.MEASURE.value:
-                duration = result.get("duration_s")
-                if isinstance(duration, (int, float)):
-                    measurement_duration_s = float(duration)
-            if command == CommandName.RETURN_MEASUREMENT_ROBOT.value:
-                returned_home = True
-            public_details = result.get("public_details")
-            if not isinstance(public_details, Mapping):
+            if isinstance(completion, Mapping) and completion.get("met") is False:
+                criterion = str(completion.get("criterion", "")).replace("_", " ")
+                messages.append(
+                    f"Attempt limit reached for {criterion}. "
+                    f"Observed {completion.get('observed')}, target {completion.get('threshold')}."
+                )
                 continue
-            motion = public_details.get("motion_audit")
-            if isinstance(motion, Mapping):
-                motions.append(motion)
-        if unmet_conditions:
-            last = unmet_conditions[-1]
-            return (
-                "The bounded workflow stopped at its attempt limit without meeting "
-                f"the completion condition: {last.get('criterion')} "
-                f"observed={last.get('observed')} target={last.get('threshold')}."
-            )
-        if motions:
-            distances = [
-                float(motion["displacement_m"])
-                for motion in motions
-                if isinstance(motion.get("displacement_m"), (int, float))
-            ]
-            final = motions[-1].get("final_position_m")
-            measurement = (
-                ""
-                if measurement_duration_s is None
-                else f" -> measured for {measurement_duration_s:g} seconds"
-            )
-            if returned_home and len(distances) >= 2:
-                final_text = ""
-                if isinstance(final, (tuple, list)) and len(final) >= 2:
-                    final_text = f" Final position ({float(final[0]):.2f}, {float(final[1]):.2f})."
-                return (
-                    f"Three steps complete: moved {distances[0]:.2f} m{measurement}, "
-                    f"then returned {distances[-1]:.2f} m to the start.{final_text}"
+            command = result.get("command")
+            status = result.get("status")
+            duration = result.get("duration_s")
+            if command == CommandName.MEASURE.value and isinstance(duration, (int, float)):
+                detector_count = result.get("detector_count")
+                if detector_count:
+                    detectors = "detector" if detector_count == 1 else "detectors"
+                    messages.append(f"Measured {detector_count} {detectors} for {duration:g} s.")
+                elif status:
+                    messages.append(str(status))
+            elif command in {
+                CommandName.EXECUTE_CANDIDATE.value,
+                CommandName.RETURN_MEASUREMENT_ROBOT.value,
+            }:
+                action = (
+                    "Return to start"
+                    if command == CommandName.RETURN_MEASUREMENT_ROBOT.value
+                    else action_names.get(str(result.get("action_type")), "Countermeasure")
                 )
-            initial = motions[0].get("initial_position_m")
-            if (
-                isinstance(initial, (tuple, list))
-                and len(initial) >= 2
-                and isinstance(final, (tuple, list))
-                and len(final) >= 2
-                and distances
-            ):
-                return (
-                    f"Moved {distances[0]:.2f} m: "
-                    f"({float(initial[0]):.2f}, {float(initial[1]):.2f}) → "
-                    f"({float(final[0]):.2f}, {float(final[1]):.2f}){measurement}."
+                outcome = "partially completed" if status == "partial" else status
+                message = f"{action} {outcome}."
+                details = result.get("public_details")
+                motion = details.get("motion_audit") if isinstance(details, Mapping) else None
+                displacement = (
+                    motion.get("displacement_m") if isinstance(motion, Mapping) else None
                 )
-        return "Movement and measurement completed."
+                if isinstance(displacement, (int, float)):
+                    message += f" Moved {displacement:.2f} m."
+                messages.append(message)
+            elif command == CommandName.PLAY.value:
+                messages.append("Simulation playing.")
+            elif command in {CommandName.PAUSE.value, CommandName.STEP.value}:
+                messages.append("Simulation paused.")
+            elif status:
+                messages.append(str(status))
+        return "\n".join(messages) or "Command completed."
 
     def update_navigation_progress(
         self,
@@ -915,13 +971,14 @@ class RadCounterDashboard:
         return self._robot_monitor.audit()
 
     def _submit_natural_language(self) -> None:
+        if not self._command_run_button.enabled:
+            return
         raw_instruction = self._command_input.get_value_as_string()
         instruction = normalize_operator_instruction(raw_instruction)
         if not instruction:
             self._command_status.set_value("Enter an instruction in English.")
             return
-        self._command_input.set_value("")
-        self._natural_language.cancel()
+        self._set_command_busy(True)
         self._schedule(
             self._interpret_natural_language(
                 instruction,
@@ -968,25 +1025,27 @@ class RadCounterDashboard:
         self._command_status.set_value(f"{prefix}Interpreting with the local model...")
         self._command_preview.set_value(instruction)
         try:
+            self._natural_language.cancel()
+            self._command_plan_scroll.scroll_y = 0
             submission = await self._natural_language.submit(instruction)
             self._command_preview.set_value(self._format_command_plan(submission))
             if submission.executed:
-                self._command_status.set_value("Command completed.")
+                self._command_status.set_value(self._format_command_completion(submission.results))
             else:
                 self._command_status.set_value(
-                    "Interpretation complete. Select the yellow '2. Confirm & run' "
-                    "button to move the robot."
+                    "Review the plan, then select ‘2. Confirm & run’ to begin."
                 )
-                self._command_confirm_button.enabled = True
-                self._command_cancel_button.enabled = True
         except Exception as exc:
             self._command_status.set_value(f"Command rejected: {type(exc).__name__}: {exc}")
             raise
         finally:
-            self._command_run_button.enabled = True
+            self._set_command_busy(False)
         return submission
 
     def _confirm_natural_language(self) -> None:
+        if not self._command_confirm_button.enabled:
+            return
+        self._set_command_busy(True)
         self._schedule(self._execute_confirmed_natural_language())
 
     async def _execute_confirmed_natural_language(self) -> None:
@@ -1004,20 +1063,23 @@ class RadCounterDashboard:
         try:
             submission = await self._natural_language.confirm()
             self._command_preview.set_value(self._format_command_plan(submission))
-            self._command_status.set_value(self._format_command_completion(submission))
+            self._command_status.set_value(self._format_command_completion(submission.results))
         except Exception as exc:
             self._command_status.set_value(f"Execution failed: {type(exc).__name__}: {exc}")
             raise
         finally:
-            self._command_run_button.enabled = True
-            self._command_confirm_button.enabled = False
-            self._command_cancel_button.enabled = False
+            self._set_command_busy(False)
         return submission
+
+    def _on_command_input_changed(self, _model: ui.AbstractValueModel) -> None:
+        if self._natural_language.pending is not None:
+            self._cancel_natural_language()
+            self._command_status.set_value("Interpret the edited instruction to see its new plan.")
 
     def _cancel_natural_language(self) -> None:
         self._natural_language.cancel()
-        self._command_confirm_button.enabled = False
-        self._command_cancel_button.enabled = False
+        self._set_command_busy(self._natural_language.busy)
+        self._command_preview.set_value("")
         self._command_status.set_value("Pending operation cancelled.")
 
     async def submit_natural_language_instruction(
@@ -1045,18 +1107,21 @@ class RadCounterDashboard:
         if not result:
             self._status.set_value(f"Stage load failed: {error}")
             return
+        self._clear_scene_runtime()
         if not self._compose_default_scene:
-            self._workflow_services = None
-            self._workflow_belief = None
-            self._command_candidates.clear()
             try:
                 self.simulation = IsaacRadiationSimulation.from_config(
-                    context.get_stage(), self.config_path
+                    context.get_stage(), self.config_path, **self._photon_options
+                )
+                self._robot_monitor.configure(
+                    self._active_system_selection,
+                    streaming_runtime=self._streaming_runtime(),
                 )
             except Exception as exc:
-                self.simulation = None
+                self._clear_scene_runtime()
                 self._status.set_value(f"Profile reload failed: {type(exc).__name__}: {exc}")
                 return
+            self._measurement.set_value(self._photon_label())
             self._status.set_value(f"Reloaded {self._system_display_name}.")
             return
         try:
@@ -1094,10 +1159,6 @@ class RadCounterDashboard:
                 f"Articulated scene composition failed: {type(exc).__name__}: {exc}"
             )
             return
-        self.simulation = None
-        self._workflow_services = None
-        self._workflow_belief = None
-        self._command_candidates.clear()
         self._status.set_value("Loaded Ridgeback+Franka and Nova Carter with IK task tooling.")
 
     @staticmethod
@@ -1110,9 +1171,21 @@ class RadCounterDashboard:
         if stage is None:
             self._status.set_value("No USD stage is open.")
             return
+        if (
+            self._workflow_services is not None
+            and self.simulation is not None
+            and self.simulation.stage == stage
+        ):
+            self._synchronize()
+            return
+        self._clear_scene_runtime()
         try:
-            self.simulation = IsaacRadiationSimulation.from_config(stage, self.config_path)
+            self.simulation = IsaacRadiationSimulation.from_config(
+                stage, self.config_path, **self._photon_options
+            )
+            self._robot_monitor.bind_streaming(self._streaming_runtime())
         except Exception as exc:
+            self._clear_scene_runtime()
             self._status.set_value(f"Runtime initialization failed: {type(exc).__name__}: {exc}")
             return
         self._sources.set_value(
@@ -1121,6 +1194,7 @@ class RadCounterDashboard:
         self._revisions.set_value(
             f"Embree geometries: {len(self.simulation.transport.geometry_paths)}"
         )
+        self._measurement.set_value(self._photon_label())
         self._status.set_value(
             "Radiation runtime ready. Hidden Truth sources remain estimator-inaccessible."
         )
@@ -1176,15 +1250,16 @@ class RadCounterDashboard:
             self._initialize_runtime()
         if self.simulation is None:
             return
-        records = self.simulation.measure(duration_s=self._duration.get_value_as_float())
-        self._latest_records = records
-        lines = [
-            f"{Path(record.detector_path).name}: {record.counts} counts / "
-            f"{record.measured_rate_cps:.2f} cps (expected {record.expected_rate_cps:.2f})"
-            for record in records
-        ]
-        self._measurement.set_value("\n".join(lines))
-        self._status.set_value(f"Integrated {len(records)} detectors without exposing Truth state.")
+        duration = float(self._duration.get_value_as_float())
+        services = self._workflow_services
+        if services is not None:
+            records = services.acquire_measurement(duration)
+            self._pending_observation = services.last_measurement
+        else:
+            self.simulation.synchronize()
+            records = self.simulation.measure(duration_s=duration)
+        self._accept_observation(records)
+        self._status.set_value(f"{self._photon_label()}\nIntegrated {len(records)} detectors.")
 
     @staticmethod
     def _color_map(values: np.ndarray) -> list[tuple[float, float, float]]:
@@ -1294,6 +1369,21 @@ class RadCounterDashboard:
             data_class="truth_source_debug_authorized",
         )
 
+    def _show_estimate_layers(self) -> None:
+        """Keep the actual pad visible in the work camera. Keep the fit on the HUD."""
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        outside_contact_view = self._robot_monitor.camera_mode != "work"
+        for name, enabled in (
+            ("BeliefSources", self._show_estimate),
+            ("SourceUncertainty", self._show_uncertainty),
+        ):
+            set_visibility(
+                stage, "/World/RadInterActVisualization/" + name,
+                outside_contact_view and enabled.get_value_as_bool(),
+            )
+
     def _apply_visualization_visibility(self) -> None:
         stage = omni.usd.get_context().get_stage()
         if stage is None:
@@ -1313,14 +1403,9 @@ class RadCounterDashboard:
                 self._show_truth.set_value(False)
                 show_truth = False
                 self._status.set_value(f"Truth overlay failed: {type(exc).__name__}: {exc}")
+        self._show_estimate_layers()
         visibility = {
             "/World/RadInterActVisualization/TruthSources": show_truth,
-            "/World/RadInterActVisualization/BeliefSources": (
-                self._show_estimate.get_value_as_bool()
-            ),
-            "/World/RadInterActVisualization/SourceUncertainty": (
-                self._show_uncertainty.get_value_as_bool()
-            ),
             "/World/RadInterActVisualization/PredictedPostAction": (
                 self._show_residual.get_value_as_bool()
             ),
@@ -1395,7 +1480,7 @@ class RadCounterDashboard:
                 positions = np.asarray([self._world_position(stage, str(path)) for path in paths])
                 ResidualVisualizer(stage).author(positions, predicted, observed, normalized)
         selected = view.get("selected_action")
-        if isinstance(selected, Mapping):
+        if isinstance(selected, Mapping) and not view.get("verification"):
             action_id = selected.get("action_id")
             candidate = self._command_candidates.get(str(action_id))
             if candidate is not None:
@@ -1405,7 +1490,7 @@ class RadCounterDashboard:
     def _export_measurement(self) -> None:
         records = getattr(self, "_latest_records", None)
         if not records:
-            self._status.set_value("Run a measurement before export.")
+            self._status.set_value("Acquire a live measurement before export.")
             return
         self.artifact_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifact_path.write_text(
@@ -1418,7 +1503,50 @@ class RadCounterDashboard:
         encoded = json.dumps(value, sort_keys=True, default=str)
         return encoded if len(encoded) <= limit else encoded[: limit - 3] + "..."
 
-    def set_workflow_view(self, view: Mapping[str, object]) -> None:
+    def focus_recording(self) -> None:
+        """Use the vertical space of the editor panes for the operator view."""
+        for name in ("Content", "Console", "Property"):
+            window = ui.Workspace.get_window(name)
+            if window and window.visible:
+                self._temporarily_hidden.append(window)
+                window.visible = False
+        self._status.set_value(self._photon_label())
+
+    def show_count_decision(self, decision: Mapping[str, object]) -> None:
+        """Show the measurement used to choose the next operation."""
+        self._duration.set_value(float(decision["latest_duration_s"]))
+        self._command_status.set_value(count_decision_text(decision))
+
+    def show_count_result(self, initial, final, threshold: float) -> None:
+        """Compare the completed baseline and verification at R, W and P."""
+        self._command_status.set_value(count_result_text(initial, final, threshold))
+
+    def _accept_observation(self, records) -> None:
+        """Keep export and the two readouts on the same live acquisition."""
+        self.show_observations([record.as_dict() for record in records], live_records=records)
+
+    def show_observations(self, records, *, live_records=()) -> None:
+        """The summary never reads source truth or expected count rates."""
+        records = tuple(records)
+        text = observed_counter_text(records)
+        if text:
+            self._latest_records = live_records
+            self._counter_summary.set_value(text)
+            self._measurement.set_value(observed_counter_text(records, all_detectors=True))
+
+    def show_integration(self, elapsed_s: float | None, duration_s: float) -> None:
+        """Show progress from the simulation clock. Counts change only at window close."""
+        text = self._photon_label()
+        if elapsed_s is not None:
+            text += f"\nIntegrating counts    {elapsed_s:.1f} / {duration_s:g} s"
+        self._status.set_value(text)
+
+    def refresh_workflow(self) -> None:
+        """Publish the last completed live window, including verification and CAD runs."""
+        services = self._workflow_services
+        self.set_workflow_view(services.workflow_view(), observation=services.latest_observation)
+
+    def set_workflow_view(self, view: Mapping[str, object], *, observation=()) -> None:
         """Display outputs supplied by an estimator/workflow without owning either."""
 
         estimate = view.get(
@@ -1434,6 +1562,13 @@ class RadCounterDashboard:
             "prediction": view.get("prediction"),
         }
         self._estimate.set_value(self._compact(estimate))
+        self._fit_summary.set_value(activity_estimate_text(estimate))
+        if observation:
+            self._accept_observation(observation)
+        else:
+            # Loaded results are display-only. Do not export a stale live
+            # acquisition under a newly displayed historical observation.
+            self.show_observations(archived_observations(view))
         self._residual.set_value(self._compact(residual))
         self._plan.set_value(self._compact(plan))
         try:
@@ -1465,9 +1600,10 @@ class RadCounterDashboard:
 
         self._workflow_services = services
         self._workflow_belief = belief
-        self._refresh_command_candidates()
-        self._select_first_candidate()
-        self._command_status.set_value("English natural-language control is ready")
+        self._pending_observation = ()
+        self._command_candidates.clear()
+        self._candidate_id.set_value("")
+        self._command_status.set_value("Ready for a robot command.")
 
     async def _run_estimation(self) -> None:
         services = self._workflow_services
@@ -1475,9 +1611,10 @@ class RadCounterDashboard:
             self._status.set_value("Bind a workflow before running estimation.")
             return
         try:
-            measurement = services.last_measurement
+            measurement = self._pending_observation
             if not measurement:
                 measurement = await services.measure()
+                self._accept_observation(measurement)
             belief = await asyncio.to_thread(
                 services.estimate,
                 measurement,
@@ -1487,7 +1624,8 @@ class RadCounterDashboard:
             self._status.set_value(f"Estimation failed: {type(exc).__name__}: {exc}")
             return
         self._workflow_belief = belief
-        self.set_workflow_view(services.workflow_view())
+        self._pending_observation = ()
+        self.refresh_workflow()
         self._refresh_command_candidates()
         self._status.set_value("Updated the public source estimate and uncertainty layers.")
 
@@ -1499,8 +1637,8 @@ class RadCounterDashboard:
             self._status.set_value("No feasible scene-derived action is available.")
 
     def _selected_candidate(self) -> Any:
-        self._refresh_command_candidates()
         action_id = self._candidate_id.get_value_as_string().strip()
+        self._refresh_selected_action(action_id)
         candidate = self._command_candidates.get(action_id)
         if candidate is None:
             raise ValueError(f"candidate is not available in the current scene: {action_id}")
@@ -1528,7 +1666,7 @@ class RadCounterDashboard:
         except Exception as exc:
             self._status.set_value(f"Preview failed: {type(exc).__name__}: {exc}")
             return
-        self.set_workflow_view(services.workflow_view())
+        self.refresh_workflow()
         self._status.set_value(
             f"Previewed {candidate.action.action_id}: {self._compact(prediction)}"
         )
@@ -1537,6 +1675,7 @@ class RadCounterDashboard:
         if not self._candidate_confirmation.get_value_as_bool():
             self._status.set_value("Confirm one physical execution before running the action.")
             return
+        self._candidate_confirmation.set_value(False)
         try:
             candidate = self._selected_candidate()
             result = await self.execute_natural_language_step(
@@ -1548,10 +1687,8 @@ class RadCounterDashboard:
         except Exception as exc:
             self._status.set_value(f"Action execution failed: {type(exc).__name__}: {exc}")
             return
-        finally:
-            self._candidate_confirmation.set_value(False)
-        self._status.set_value(f"Physical action completed: {self._compact(result)}")
         self._select_first_candidate()
+        self._status.set_value(self._format_command_completion((result,)))
 
     def _save_evaluation_snapshot(self) -> None:
         run_id = self._experiment_run_id.get_value_as_string().strip()
@@ -1569,11 +1706,7 @@ class RadCounterDashboard:
         stage_identifier = None if root_layer is None else str(root_layer.identifier)
         records = tuple(getattr(self, "_latest_records", ()))
         services = self._workflow_services
-        config_digest = (
-            hashlib.sha256(self.config_path.read_bytes()).hexdigest()
-            if self.config_path.is_file()
-            else None
-        )
+
         payload = {
             "schema_version": 1,
             "artifact_type": "operator_evaluation_snapshot",
@@ -1582,7 +1715,6 @@ class RadCounterDashboard:
             "baseline": baseline,
             "stage_identifier": stage_identifier,
             "runtime_config": str(self.config_path),
-            "runtime_config_sha256": config_digest,
             "measurements": [
                 {
                     "detector_path": str(record.detector_path),
@@ -1605,11 +1737,11 @@ class RadCounterDashboard:
         )
 
     @staticmethod
-    def _candidate_label(candidate: Any) -> str:
+    def _candidate_label(candidate: Any, display_name: str | None = None) -> str:
         action = candidate.action
         target = "scene target"
         if action.target_prim_path:
-            target = Path(str(action.target_prim_path)).name
+            target = target_name(str(action.target_prim_path), display_name)
         labels = {
             "measure": "move to station; measuring requires a separate step",
             "decontaminate": "decontaminate",
@@ -1630,7 +1762,20 @@ class RadCounterDashboard:
         suffix = "" if not details else " · " + " · ".join(details)
         return f"{labels.get(action_type, action_type)} · {target}{suffix}"
 
-    def _refresh_command_candidates(self) -> tuple[AvailableAction, ...]:
+    def _refresh_selected_action(self, action_id: str) -> None:
+        # A prior selection narrows the search only. The route, reach and
+        # feasibility must always be evaluated against the current scene.
+        item = self._command_candidates.get(action_id)
+        if item is None:
+            self._refresh_command_candidates()
+        else:
+            self._refresh_command_candidates(
+                action_type=item.action.action_type, target_path=item.action.target_prim_path
+            )
+
+    def _refresh_command_candidates(
+        self, *, action_type: str | None = None, target_path: str | None = None
+    ) -> tuple[AvailableAction, ...]:
         services = self._workflow_services
         belief = self._workflow_belief
         if services is None or belief is None:
@@ -1639,7 +1784,11 @@ class RadCounterDashboard:
         from radcounter.core.planning import DeterministicFeasibilityChecker
 
         checker = DeterministicFeasibilityChecker()
-        candidates = services.candidate_generator.generate_all(belief, services.last_diagnosis)
+        generator = services.candidate_generator
+        if action_type is not None and hasattr(generator, "generate_for_action"):
+            candidates = generator.generate_for_action(belief, action_type, target_path)
+        else:
+            candidates = generator.generate_all(belief, services.last_diagnosis)
         self._command_candidates = {item.action.action_id: item for item in candidates}
         stage = omni.usd.get_context().get_stage()
 
@@ -1650,20 +1799,19 @@ class RadCounterDashboard:
             prim = stage.GetPrimAtPath(str(path))
             if not prim or not prim.IsValid():
                 return None
-            display_name = str(prim.GetDisplayName() or "").strip()
-            return display_name or prim.GetName()
+            return target_name(str(path), prim.GetDisplayName())
 
         return tuple(
             AvailableAction(
                 action_id=item.action.action_id,
                 action_type=str(item.action.action_type),
-                label=self._candidate_label(item),
+                label=self._candidate_label(item, name),
                 target=(
                     None
                     if item.action.target_prim_path is None
                     else str(item.action.target_prim_path)
                 ),
-                target_label=target_label(item),
+                target_label=name,
                 robot_id=str(item.action.robot_id),
                 execution_mode=(
                     str(item.action.parameters["decon_profile"])
@@ -1679,6 +1827,7 @@ class RadCounterDashboard:
                 feasible=checker.evaluate(item, services.resources).feasible,
             )
             for item in candidates
+            for name in (target_label(item),)
         )
 
     def natural_language_context(self) -> CommandContext:
@@ -1752,7 +1901,7 @@ class RadCounterDashboard:
         belief = self._workflow_belief
         if services is None or belief is None:
             raise RuntimeError("physical workflow is not initialized")
-        self._refresh_command_candidates()
+        self._refresh_selected_action(candidate_id)
         candidate = self._command_candidates.get(candidate_id)
         if candidate is None:
             raise RuntimeError(f"action is no longer available: {candidate_id}")
@@ -1764,34 +1913,42 @@ class RadCounterDashboard:
         action = candidate.action
         if action.action_type == ActionType.MEASURE:
             self._navigation_status_prefix = "Moving to measurement station"
+        self._command_status.set_value(f"Executing {action.action_type.replace('_', ' ')}...")
         self._robot_monitor.begin_action(action)
         try:
             prediction = services.preview(action, belief)
+            self._pending_observation = ()
             result = self._complete_immediate(services.execute(action))
             if result.status not in {ActionStatus.COMPLETED, ActionStatus.PARTIAL}:
                 raise RuntimeError(f"{candidate_id} failed: {result.public_details}")
             diagnosis = None
             if action.action_type != ActionType.MEASURE:
                 verification = self._complete_immediate(services.verify(action))
+                self._accept_observation(verification)
                 diagnosis = services.diagnose(prediction, verification)
                 belief = services.update(belief, diagnosis)
                 self._workflow_belief = belief
-            self.set_workflow_view(services.workflow_view())
-        except Exception:
+            self.refresh_workflow()
+        except Exception as error:
             self._robot_monitor.finish_action(success=False)
+            self._command_status.set_value(f"Execution failed: {error}")
             raise
         self._robot_monitor.finish_action(
-            success=True,
+            success=result.status == ActionStatus.COMPLETED,
+            partial=result.status == ActionStatus.PARTIAL,
             public_details=result.public_details,
         )
-        return {
+        completion = {
             "command": CommandName.EXECUTE_CANDIDATE.value,
             "action_id": candidate_id,
             "action_type": str(action.action_type),
+            "completed_sim_s": float(result.completed_sim_s),
             "status": str(result.status),
             "public_details": dict(result.public_details),
             "diagnosed": diagnosis is not None,
         }
+        self._command_status.set_value(self._format_command_completion((completion,)))
+        return completion
 
     def _return_measurement_robot_command_sync(self) -> dict[str, object]:
         services = self._workflow_services
@@ -1799,21 +1956,30 @@ class RadCounterDashboard:
         if controller is None:
             raise RuntimeError("measurement robot controller is not initialized")
         self._navigation_status_prefix = "Measurement robot returning to start"
-        self._robot_monitor.begin_operation(
-            robot_id="measurement",
-            operation="Return to start",
-            phase="returning_home",
-        )
+        self._pending_observation = ()
+        self._command_status.set_value(self._navigation_status_prefix)
         try:
-            report = controller.return_home()
-        except Exception:
+            route = services.candidate_generator.plan_measurement_return(controller.home_position_m)
+            if route is None:
+                raise RuntimeError("no collision-free route from the current pose to home")
+            self._robot_monitor.begin_operation(
+                robot_id="measurement",
+                operation="Return to start",
+                phase="returning_home",
+                route_m=route,
+                target_m=controller.home_position_m,
+            )
+            report = controller.return_home(planned_route_m=route)
+        except Exception as error:
             self._robot_monitor.finish_action(success=False)
+            self._command_status.set_value(f"Return failed: {error}")
             raise
         if not report.success:
             self._robot_monitor.finish_action(success=False)
+            self._command_status.set_value(f"Return failed: {report.message}")
             raise RuntimeError(report.message)
         self._robot_monitor.finish_action(success=True)
-        return {
+        completion = {
             "command": CommandName.RETURN_MEASUREMENT_ROBOT.value,
             "status": "completed",
             "public_details": {
@@ -1827,6 +1993,8 @@ class RadCounterDashboard:
                 },
             },
         }
+        self._command_status.set_value(self._format_command_completion((completion,)))
+        return completion
 
     def process_pending_natural_language_actions(self) -> None:
         """Execute one physical action outside Kit's asyncio callback context."""
@@ -1924,6 +2092,10 @@ class RadCounterDashboard:
             future.cancel()
         self._physical_command_queue.clear()
         self._natural_language.shutdown()
+        for window in self._temporarily_hidden:
+            window.visible = True
+        self._temporarily_hidden.clear()
+        self._robot_monitor.on_camera_change = None
         self._robot_monitor.destroy()
         self._workflow_services = None
         self._workflow_belief = None

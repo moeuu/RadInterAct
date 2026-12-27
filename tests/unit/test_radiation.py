@@ -26,6 +26,22 @@ def _detector() -> DetectorSpec:
     )
 
 
+def test_pulse_channels_are_checked_before_grouping(tmp_path):
+    path = tmp_path / "response.npz"
+    args = dict(energy_keV=[80, 800], edges_keV=[0, 100, 200])
+    np.savez(path, area_m2=[[2, 0], [1, 2]], **args)
+    raw = DetectorSpec.from_response_npz("d", path)
+    np.testing.assert_allclose(raw.effective_area_m2([80, 800]), [[2, 0], [1, 2]])
+    np.testing.assert_array_equal(raw.background_cps_per_bin, [0.0, 0.0])
+    with pytest.raises(ValueError, match="channel center"):
+        DetectorSpec.from_response_npz("d", path, energy_bin_edges_keV=np.array([0, 40]))
+    with pytest.raises(ValueError, match="finite"):
+        DetectorSpec.from_response_npz("d", path, dead_time_s=float("nan"))
+    np.savez(path, area_m2=[[2, -1], [1, 2]], **args)
+    with pytest.raises(ValueError, match="invalid pulse channels"):
+        DetectorSpec.from_response_npz("d", path, energy_bin_edges_keV=np.array([0, 200]))
+
+
 def test_point_source_inverse_square() -> None:
     backend = AnalyticTransportBackend()
     backend.build_scene([], MaterialTable(()))

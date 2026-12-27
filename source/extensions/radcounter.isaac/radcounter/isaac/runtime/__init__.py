@@ -1,5 +1,6 @@
 """Isaac runtime lifecycle and simulation adapters."""
 
+from .adaptive_survey import AdaptiveSurvey
 from .physics_loop import IsaacPhysicsStepLoop, PhysicsLoopStatus
 from .rotating_shield import (
     IsaacPhysicalRotatingShield,
@@ -17,6 +18,7 @@ from .simulation import (
 )
 
 __all__ = [
+    "AdaptiveSurvey",
     "IsaacPhysicsStepLoop",
     "IsaacPhysicalRotatingShield",
     "IsaacRadiationSimulation",

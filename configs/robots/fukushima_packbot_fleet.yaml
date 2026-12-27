@@ -8,7 +8,7 @@ robots:
     fixed_base: false
     collision_from_visuals: false
     collision_type: Convex Hull
-    translation_m: [2.0, -1.0, 0.0]
+    translation_m: [-10.5, -1.0, 0.0]
     reference:
       model_id: irobot-packbot-fukushima
       manufacturer: iRobot

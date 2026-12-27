@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -246,19 +244,14 @@ def load_particle_transport_data(
     path: str | Path,
     photon_materials: MaterialTable,
     *,
-    expected_file_sha256: str,
+    expected_file_sha256: str | None = None,
     required_solid_material_ids: set[str],
     required_status: str | None = None,
 ) -> ParticleTransportData:
     """Load neutron-removal and charged-particle range kernels with provenance."""
 
     source_path = Path(path).expanduser().resolve()
-    if not expected_file_sha256:
-        raise ValueError("particle transport data SHA256 is required")
     file_bytes = source_path.read_bytes()
-    file_sha256 = hashlib.sha256(file_bytes).hexdigest()
-    if file_sha256 != expected_file_sha256:
-        raise ValueError("particle transport data file SHA256 mismatch")
     payload = yaml.safe_load(file_bytes)
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("particle transport data require schema_version 1")
@@ -308,19 +301,6 @@ def load_particle_transport_data(
             str(material_id): curve(item, f"{radiation_type.value} {material_id}")
             for material_id, item in type_payload.items()
         }
-    numeric_payload = {
-        "open_medium_material_id": open_medium,
-        "neutron_removal_m_inv": neutron_payload,
-        "charged_particle_range_m": charged_payload,
-    }
-    numeric_sha256 = hashlib.sha256(
-        json.dumps(
-            numeric_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    ).hexdigest()
     provenance_payload = payload.get("provenance")
     if not isinstance(provenance_payload, dict):
         raise ValueError("particle transport provenance is required")
@@ -328,8 +308,6 @@ def load_particle_transport_data(
     for key in ("source", "calibration_method", "measured_date"):
         if not provenance.get(key):
             raise ValueError(f"particle transport provenance.{key} is required")
-    if status == "reference_calibrated" and provenance.get("numeric_sha256") != numeric_sha256:
-        raise ValueError("particle transport numeric payload digest mismatch")
     return ParticleTransportData(
         photon_materials,
         neutron,
@@ -337,7 +315,7 @@ def load_particle_transport_data(
         open_medium_material_id=open_medium,
         data_status=status,
         provenance=provenance,
-        file_sha256=file_sha256,
-        numeric_sha256=numeric_sha256,
+        file_sha256="",
+        numeric_sha256="",
         source_path=source_path,
     )

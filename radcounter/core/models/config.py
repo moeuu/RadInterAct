@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -73,12 +74,80 @@ class RuntimeConfig(StrictModel):
     output_directory: str = "outputs"
 
 
+class EmissionCone(StrictModel):
+    """Sample more launch directions here, preserving an isotropic source."""
+
+    axis_world: tuple[float, float, float]
+    half_angle_deg: float = Field(gt=0, lt=180)
+    mixture_fraction: float = Field(default=0.4, gt=0, lt=1)
+
+    @model_validator(mode="after")
+    def check_axis(self) -> EmissionCone:
+        length = math.hypot(*self.axis_world)
+        if not math.isfinite(length) or length == 0:
+            raise ValueError("importance cone axis must be finite and nonzero")
+        return self
+
+
+Density = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+
+
+class PhotonDensities(StrictModel):
+    """Bulk density in g/cm³ at fixed elemental composition."""
+
+    air: Density | None = None
+    water: Density | None = None
+    concrete: Density | None = None
+    aluminum: Density | None = None
+    steel: Density | None = None
+    lead: Density | None = None
+
+
 class RadiationConfig(StrictModel):
     transport_backend: Literal["analytic", "embree"] = "analytic"
     scatter_model: Literal[
-        "primary_only", "reference_calibrated_optical_depth_buildup"
+        "primary_only",
+        "uncollided",
+        "multiple_scatter",
+        "reference_calibrated_optical_depth_buildup",
     ] = "primary_only"
     minimum_distance_m: float = Field(default=0.01, gt=0)
+    scatter_histories: int = Field(default=4096, ge=1)
+    scatter_workers: int = Field(default=4, ge=1)
+    first_flight_bias: float = Field(default=0.0, ge=0, lt=1)
+    rayleigh_samples: int = Field(default=0, ge=0, strict=True)
+    paired_aperture: bool = Field(default=False, strict=True)
+    separate_line_streams: bool = Field(default=False, strict=True)
+    importance_cone: EmissionCone | None = None
+    density_g_cm3: PhotonDensities | None = None
+    local_bremsstrahlung: bool = False
+    probe_radius_m: float = Field(default=0.038, ge=0)
+    world_bounds_m: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+
+    @model_validator(mode="after")
+    def validate_transport(self) -> RadiationConfig:
+        if self.density_g_cm3 is not None and self.scatter_model not in (
+            "uncollided",
+            "multiple_scatter",
+        ):
+            raise ValueError("density_g_cm3 requires uncollided or multiple_scatter")
+        if (
+            self.scatter_model in ("uncollided", "multiple_scatter")
+            and self.transport_backend != "embree"
+        ):
+            raise ValueError(f"{self.scatter_model} requires transport_backend: embree")
+        if self.scatter_model != "multiple_scatter":
+            for key in (
+                "local_bremsstrahlung", "first_flight_bias", "importance_cone", "rayleigh_samples",
+                "paired_aperture", "separate_line_streams",
+            ):
+                if getattr(self, key):
+                    raise ValueError(f"{key} requires multiple_scatter")
+        if self.rayleigh_samples and not self.probe_radius_m:
+            raise ValueError("rayleigh_samples requires a finite probe")
+        if self.paired_aperture and not self.probe_radius_m:
+            raise ValueError("paired_aperture requires a finite probe")
+        return self
 
 
 class ScenarioConfig(StrictModel):

@@ -14,6 +14,43 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "source/extensions/radcounter.isaac")]
 
 
+def check_command_outcomes(dashboard_class) -> None:
+    results = (
+        {
+            "command": "execute_candidate",
+            "action_type": "decontaminate",
+            "status": "partial",
+            "workflow_step": 1,
+        },
+        {
+            "command": "execute_candidate",
+            "action_type": "move_shield",
+            "status": "completed",
+            "workflow_step": 2,
+        },
+        {"command": "measure", "duration_s": 2.0, "detector_count": 5, "workflow_step": 3},
+    )
+    assert dashboard_class._format_command_completion(results).splitlines() == [
+        "Decontamination partially completed.",
+        "Shield repositioning completed.",
+        "Measured 5 detectors for 2 s.",
+    ]
+    limited = {
+        **results[0],
+        "attempt": 2,
+        "max_attempts": 2,
+        "completion_condition": {
+            "met": False,
+            "criterion": "decontamination_removed_fraction_at_least",
+            "observed": 0.4,
+            "threshold": 0.5,
+        },
+    }
+    summary = dashboard_class._format_command_completion((results[0], limited))
+    assert summary.startswith("Attempt limit reached")
+    assert "Observed 0.4, target 0.5." in summary
+
+
 def main() -> int:
     from isaacsim import SimulationApp
 
@@ -24,6 +61,7 @@ def main() -> int:
         from pxr import Sdf, UsdGeom
         from radcounter.isaac.ui.dashboard import RadCounterDashboard
 
+        check_command_outcomes(RadCounterDashboard)
         context = omni.usd.get_context()
         assert context.open_stage(str(ROOT / "assets/environments/radcounter_vertical_slice.usda"))
         for _ in range(6):

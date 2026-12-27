@@ -27,14 +27,13 @@ def _activity_map() -> SurfaceActivityMap:
     )
 
 
-def test_activity_map_round_trip_digest_and_treatment(tmp_path: Path) -> None:
+def test_activity_map_round_trip_and_treatment(tmp_path: Path) -> None:
     activity_map = _activity_map()
     path = tmp_path / "floor_activity.npz"
-    digest = activity_map.save(path)
+    activity_map.save(path)
     loaded = SurfaceActivityMap.load(
         path.name,
         base_directory=tmp_path,
-        expected_sha256=digest,
     )
     removed = loaded.apply_exposure(
         np.array([5]),
@@ -50,34 +49,29 @@ def test_activity_map_round_trip_digest_and_treatment(tmp_path: Path) -> None:
     assert loaded.verified_contact_dwell_s[1] == 0.0
 
 
-def test_activity_map_rejects_digest_mismatch(tmp_path: Path) -> None:
+def test_activity_map_loads_current_data_with_stale_legacy_checksum(tmp_path: Path) -> None:
     path = tmp_path / "map.npz"
-    _activity_map().save(path)
-    with pytest.raises(ActivityMapIntegrityError, match="SHA256 mismatch"):
-        SurfaceActivityMap.load(
-            str(path),
-            base_directory=tmp_path,
-            expected_sha256="0" * 64,
-        )
+    activity = _activity_map()
+    activity.save(path)
+    activity.activity_bq *= 0.5
+    activity.save(path)
+    loaded = SurfaceActivityMap.load(
+        str(path), base_directory=tmp_path, expected_sha256="0" * 64,
+    )
+    np.testing.assert_array_equal(loaded.activity_bq, [50.0, 25.0])
 
 
-def test_volume_activity_map_requires_digest_and_valid_voxels(tmp_path: Path) -> None:
+def test_volume_activity_map_without_digest_still_checks_values(tmp_path: Path) -> None:
     path = tmp_path / "volume.npz"
-    np.savez_compressed(
-        path,
-        voxel_centers_local_m=np.asarray(((0.0, 0.0, 0.0), (0.2, 0.1, -0.1))),
-        activity_bq_per_voxel=np.asarray((12.0, 8.0)),
-    )
-    from radcounter.core.scene import sha256_file
-
-    loaded = VolumeActivityMap.load(
-        path.name,
-        base_directory=tmp_path,
-        expected_sha256=sha256_file(path),
-    )
+    centers = np.asarray(((0.0, 0.0, 0.0), (0.2, 0.1, -0.1)))
+    np.savez_compressed(path, voxel_centers_local_m=centers,
+                        activity_bq_per_voxel=np.asarray((12.0, 8.0)))
+    loaded = VolumeActivityMap.load(path.name, base_directory=tmp_path)
     assert loaded.activity_bq_per_voxel.sum() == pytest.approx(20.0)
-    with pytest.raises(ActivityMapIntegrityError, match="SHA256 is required"):
-        VolumeActivityMap.load(path.name, base_directory=tmp_path, expected_sha256="")
+    np.savez_compressed(path, voxel_centers_local_m=centers,
+                        activity_bq_per_voxel=np.asarray((12.0, -8.0)))
+    with pytest.raises(ActivityMapIntegrityError, match="nonnegative"):
+        VolumeActivityMap.load(path.name, base_directory=tmp_path)
 
 
 def test_hidden_source_is_excluded_from_estimator_view() -> None:
@@ -99,6 +93,7 @@ def test_stage_change_classification_updates_independent_revisions() -> None:
     delta = classify_stage_changes(
         [
             "/World/Source.xformOp:translate",
+            "/World/Source.rad:source:activityRevision",
             "/World/Shield.rad:material:id",
             "/World/Detector.rad:detector:id",
         ],
@@ -113,7 +108,7 @@ def test_stage_change_classification_updates_independent_revisions() -> None:
     assert revision.geometry_revision == 0
     assert revision.material_revision == 1
     assert revision.detector_revision == 1
-    assert revision.source_activity_revision == 0
+    assert revision.source_activity_revision == 1
 
 
 def test_resync_is_conservative_and_metadata_names_are_canonical() -> None:

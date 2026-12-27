@@ -44,7 +44,7 @@ class PathLengthBatch:
 
 
 class RayTransportBackend(Protocol):
-    """Batch finite-segment transport contract implemented by all backends."""
+    """Batch finite-segment transport for mutable geometry."""
 
     def build_scene(self, meshes: Sequence[object], material_table: MaterialTable) -> None: ...
 
@@ -74,9 +74,10 @@ class AnalyticTransportBackend:
     def build_scene(self, meshes: Sequence[object], material_table: MaterialTable) -> None:
         """Accept only explicit analytic slabs; never pretend to trace meshes."""
 
-        if any(not isinstance(item, AnalyticSlab) for item in meshes):
+        slabs = tuple(item for item in meshes if isinstance(item, AnalyticSlab))
+        if len(slabs) != len(meshes):
             raise TypeError("AnalyticTransportBackend accepts AnalyticSlab objects only")
-        self._slabs = tuple(meshes)  # type: ignore[assignment]
+        self._slabs = slabs
         self._materials = material_table
         self._revision += 1
 

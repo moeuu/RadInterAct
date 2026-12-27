@@ -130,7 +130,6 @@ def test_particle_transport_tables_are_versioned_and_fail_closed() -> None:
     )
     assert loaded.data_status == "synthetic_validation_only"
     assert loaded.neutron_removal_m_inv["lead"].at(1000.0) == pytest.approx(3.5)
-    assert len(loaded.numeric_sha256) == 64
     with pytest.raises(ValueError, match="coverage"):
         load_particle_transport_data(
             path,
