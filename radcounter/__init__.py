@@ -1,6 +1,6 @@
 """RadInterAct packages (the ``radcounter`` namespace is retained for compatibility)."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 # Allow Isaac Sim extensions to contribute modules under radcounter.*.
 from pkgutil import extend_path as _extend_path

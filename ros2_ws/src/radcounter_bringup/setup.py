@@ -6,7 +6,7 @@ package_name = "radcounter_bringup"
 
 setup(
     name=package_name,
-    version="0.2.0",
+    version="1.0.0",
     packages=find_packages(),
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
@@ -16,8 +16,8 @@ setup(
     ],
     install_requires=["setuptools"],
     zip_safe=True,
-    maintainer="RadInterAct contributors",
-    maintainer_email="maintainers@example.invalid",
+    maintainer="Eiji Morita",
+    maintainer_email="73044090+moeuu@users.noreply.github.com",
     description="ROS 2 Jazzy bringup for RadInterAct",
     license="BSD-3-Clause",
     entry_points={

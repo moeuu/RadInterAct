@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest a new scenario, model, interface or guide.
+body:
+  - type: textarea
+    id: purpose
+    attributes:
+      label: What are you trying to simulate or measure?
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What would you like to change?
+      description: Include an example and how you would tell that it works.
+    validations:
+      required: true

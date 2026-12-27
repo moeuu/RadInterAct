@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation · RadInterAct</title>
+  <meta name="description" content="Install the RadInterAct core, inspect your first measurement and connect Isaac Sim, Embree and ROS 2. Includes a guide to the four-room example.">
+  <link rel="canonical" href="https://moeuu.github.io/RadInterAct/guide.html">
+  <meta property="og:title" content="Documentation · RadInterAct">
+  <meta property="og:description" content="Install the RadInterAct core, inspect your first measurement and connect Isaac Sim, Embree and ROS 2. Includes a guide to the four-room example.">
+  <meta property="og:image" content="https://moeuu.github.io/RadInterAct/media/shield.jpg">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#102c32">
+  <link rel="icon" type="image/svg+xml" href="media/mark.svg">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+  <a class="brand" href="./"><img src="media/mark.svg" alt="" width="34" height="34">RadInterAct</a>
+  <a class="version" href="https://github.com/moeuu/RadInterAct/releases/tag/v1.0">v1.0</a>
+  <nav aria-label="Main">
+    <a href="./#demo">Demo</a>
+    <a href="guide.html" aria-current="page">Documentation</a>
+    <a href="./#contribute">Contribute</a>
+    <a class="git" href="https://github.com/moeuu/RadInterAct"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.8-.25.8-.56v-2.18c-3.23.69-3.91-1.36-3.91-1.36-.53-1.35-1.29-1.7-1.29-1.7-1.05-.73.08-.71.08-.71 1.16.08 1.77 1.2 1.77 1.2 1.04 1.78 2.72 1.26 3.39.96.1-.75.4-1.26.73-1.55-2.58-.3-5.29-1.3-5.29-5.74 0-1.27.45-2.3 1.2-3.11-.12-.3-.52-1.47.11-3.06 0 0 .97-.31 3.19 1.19a11.1 11.1 0 0 1 5.8 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.59.24 2.76.12 3.06a4.5 4.5 0 0 1 1.19 3.11c0 4.46-2.71 5.44-5.3 5.73.42.36.79 1.07.79 2.16v3.2c0 .31.2.67.8.55A11.6 11.6 0 0 0 12 .7Z"/></svg> GitHub <span aria-hidden="true">↗</span></a>
+  </nav>
+</div></header>
+<main id="main">
+<div class="wrap manual">
+  <aside aria-label="Guide contents">
+    <div class="kicker">On this page</div>
+    <a href="#first-run">First survey</a>
+    <a href="#scenes">Create a scenario</a>
+    <a href="#isaac">Isaac Sim GUI</a>
+    <a href="#transport">Photon transport</a>
+    <a href="#robots">Robots and ROS 2</a>
+    <a href="#experiment">Four-room example</a>
+    <a href="#help">Troubleshooting</a>
+    <a href="https://github.com/moeuu/RadInterAct/tree/main/docs">All guides ↗</a>
+  </aside>
+  <article>
+    <h1>Documentation</h1>
+    <p>Start with a detector in free space. Add geometry and robot interaction when you need them. The command names and Python imports use <code>radcounter</code>.</p>
+    <h2 id="first-run">Run your first survey</h2>
+    <p>Install Git and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. These Bash commands use the tagged release and Python 3.12. The analytic example runs on a CPU without a separate simulator.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>git clone --branch v1.0 https://github.com/moeuu/RadInterAct.git
+cd RadInterAct
+uv sync --locked
+uv run radcounter-validate configs/scenarios/analytic_free_space.yaml
+uv run radcounter-headless configs/scenarios/analytic_free_space.yaml</code></pre></div>
+    <p>The validator should report <code>"valid": true</code>. The headless command writes two measurements to <code>outputs/analytic_free_space/seed-20260714/measurements.json</code>. Read them from the repository root.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>uv run python - &lt;&lt;'PY'
+import json
+from pathlib import Path
+
+run = Path("outputs/analytic_free_space/seed-20260714")
+for row in json.loads((run / "measurements.json").read_text()):
+    x = row["position_world_m"][0]
+    rate = sum(row["expected_rate_cps_per_bin"])
+    print(f"{x:g} m: {rate:.2f} counts/s")
+PY</code></pre></div>
+    <table>
+      <thead><tr><th>Distance</th><th>Expected total rate</th><th>Window</th></tr></thead>
+      <tbody><tr><td>1 m</td><td>79.97 counts/s</td><td>10 s</td></tr><tr><td>2 m</td><td>20.29 counts/s</td><td>10 s</td></tr></tbody>
+    </table>
+    <p>Doubling the distance reduces the direct contribution roughly fourfold. The total also includes background and detector dead time. <code>counts_per_bin</code> contains one random draw per energy bin. Its sum is a count over the window.</p>
+    <h2 id="scenes">Create a scenario</h2>
+    <p>Copy the <a href="https://github.com/moeuu/RadInterAct/blob/main/configs/scenarios/analytic_free_space.yaml">example YAML</a> beside the original. Change <code>scenario_id</code> to <code>distance_sweep</code> so the results have their own directory. Under <code>measurement_poses</code>, change the second position to <code>[3.0, 0.0, 0.0]</code>. Save the copy as <code>configs/scenarios/distance_sweep.yaml</code>.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>uv run radcounter-validate configs/scenarios/distance_sweep.yaml
+uv run radcounter-headless configs/scenarios/distance_sweep.yaml</code></pre></div>
+    <p>Position is in metres, activity in Bq, energy in keV and effective area in m². Keep the seed fixed while changing one input. Reusing a scenario ID and seed uses the same output location.</p>
+    <ul>
+      <li><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/scenarios.md">Scenario format</a> and <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/experiments.md">built-in experiments</a></li>
+      <li><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/environment-import.md">Import meshes, CAD and point clouds</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/usd_metadata.md">USD metadata</a></li>
+      <li><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/large-environments.md">Large environments</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/system-profiles.md">System profiles</a></li>
+    </ul>
+    <h2 id="isaac">Run the robot GUI</h2>
+    <p>The 3D workflow targets Ubuntu 24.04, NVIDIA Isaac Sim 6.0.1, Python 3.12, a supported NVIDIA GPU and Embree 4. Install <a href="https://docs.isaacsim.omniverse.nvidia.com/">Isaac Sim</a> separately. The native module needs CMake, a C++17 compiler, Python development headers and <a href="https://www.embree.org/">Embree</a> with its CMake package.</p>
+    <p>Set the first two paths to your installations. The Isaac path is a separate uv project with Isaac Sim and its dependencies. Keep the two Python environments separate.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>export RADCOUNTER_ISAAC_ROOT="$HOME/.local/isaacsim/6.0.1-uv"
+export RADCOUNTER_EMBREE_ROOT="$HOME/.local/embree/4.3.0/usr"
+export RADCOUNTER_HOST_ENV_NO_ROS=1
+source scripts/host_env.sh
+uv sync --locked --group native
+./scripts/build_native.sh
+export PYTHONPATH="$PWD:$PWD/build/native/python${PYTHONPATH:+:$PYTHONPATH}"</code></pre></div>
+    <p>After reviewing and accepting NVIDIA’s license terms for the installation, launch the interactive example. The asset loader needs access to the robot models. For a local asset root, append <code>--robot-assets-root /path/to/assets</code> where that directory contains <code>Isaac/Robots</code>.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>OMNI_KIT_ACCEPT_EULA=YES uv run --project "$RADCOUNTER_ISAAC_ROOT" --locked \
+  python scripts/run_gui.py --photon-transport multiple_scatter</code></pre></div>
+    <p>Use the <strong>Operations</strong> window to choose a profile and the camera controls to follow a robot. The <a href="./#demo">recorded four-room mission</a> uses a dedicated study configuration and camera overlay.</p>
+    <img src="media/console.jpg" alt="Four-room study view showing the robot carrying the screen, wheel motion, floor plan and detector readings" width="1856" height="1044" loading="lazy">
+    <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/isaac-workflow.md">Isaac workflow</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-monitoring.md">Monitoring and cameras</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/natural-language-control.md">Optional local commands</a></p>
+    <h2 id="transport">Choose the photon calculation</h2>
+    <p>The GUI accepts <code>--photon-transport</code>. The headless scenario specifies a backend and a scattering model in its radiation settings.</p>
+    <ul>
+      <li><code>primary_only</code> runs the direct point model used by the CPU example.</li>
+      <li><code>uncollided</code> traces direct transmission to a finite detector aperture through the material geometry.</li>
+      <li><code>multiple_scatter</code> also tracks collisions and secondary contributions. Set <code>--scatter-histories 32768</code> to request a larger sampling budget in the GUI.</li>
+    </ul>
+    <p>More photon histories reduce numerical sampling variation. A longer measurement window changes the counting statistics. For a comparison, keep the detector response, viewpoints and time intervals consistent.</p>
+    <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/radiation_model.md">Model and units</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/native-embree.md">Native build</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/detector-integration.md">Detector integration</a></p>
+    <h2 id="robots">Connect robots and ROS 2</h2>
+    <p>Start with the <a href="https://github.com/moeuu/RadInterAct/blob/main/configs/robots/fleet.example.yaml">example fleet</a>. A controller can use public observations, geometry and a belief state. Changes in source activity remain internal to the simulator. After an action, measure again to evaluate its effect.</p>
+    <p>ROS 2 Jazzy is optional. In a shell with your Jazzy setup sourced, use <code>colcon</code> in <a href="https://github.com/moeuu/RadInterAct/tree/main/ros2_ws">ros2_ws</a> to build the packages and source the resulting workspace.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>cd ros2_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 interface show radcounter_msgs/action/ExecuteRobotTask</code></pre></div>
+    <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/generic-robots.md">Robot import</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-control.md">Robot input</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros2.md">ROS 2 interfaces</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros-motion-gateway.md">Motion gateway</a></p>
+    <h2 id="experiment">Four-room example</h2>
+    <p>The <a href="./#surveys">interactive readings</a> come from one recorded Isaac Sim run. Configuration F, seed 6701, uses the baseline contact and release targets. The screen travels from room 4 to room 1. The video contains accelerated excerpts from that run, with the camera viewport isolated from the interface.</p>
+    <p>The <a href="media/surveys.csv" download>CSV</a> contains five 20-second surveys. Columns R, W and P refer to the work surface, collection case and a remote monitor. Rates are window averages in counts/s. The sampled counts are separate observations. Wall, pad and case activity are in MBq.</p>
+    <p>At the monitor, placement reduces the expected rate from 13.22 to 12.21 counts/s, even though the sampled counts increase from 242 to 256. A single observation can move in the opposite direction from the expected rate.</p>
+    <p>Follow the <a href="https://github.com/moeuu/RadInterAct/blob/main/validation/isonees/REPRODUCE.md">reproduction instructions</a> for matched missions in three facilities. Geant4 evaluates transport with the same source and material states. The example uses a prescribed removal law and synthetic efficiencies.</p>
+    <p class="note">This research software does not establish physical removal performance, calibrate a real detector or determine worker dose.</p>
+    <h2 id="help">Troubleshooting</h2>
+    <h3>The command is missing</h3>
+    <p>Run commands from the repository root with <code>uv run</code>. Check <code>uv run python --version</code> for Python 3.12 and rerun <code>uv sync --locked</code>.</p>
+    <h3>CMake cannot locate Embree</h3>
+    <p>Set <code>RADCOUNTER_EMBREE_ROOT</code> to the installation prefix containing the CMake package. Source <code>scripts/host_env.sh</code> again and rebuild. See <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/native-embree.md">native module diagnostics</a>.</p>
+    <h3>A run stops before delivery</h3>
+    <p>Inspect the last completed operation and the location of the recovered activity. The load may still be on the pad. Preserve that state when comparing the readings.</p>
+    <p><a href="https://github.com/moeuu/RadInterAct/issues/new/choose">Report a problem ↗</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/CONTRIBUTING.md">Contribution guide</a></p>
+  </article>
+</div>
+</main>
+<footer><div class="wrap bar">
+  <a class="brand" href="./"><img src="media/mark.svg" alt="" width="34" height="34">RadInterAct</a>
+  <a href="https://github.com/moeuu/RadInterAct/blob/main/LICENSE">BSD 3-Clause</a>
+  <a href="https://github.com/moeuu/RadInterAct/blob/main/THIRD_PARTY_NOTICES.md">Third-party notices</a>
+  <a href="https://github.com/moeuu/RadInterAct/blob/main/CITATION.cff">Cite the software</a>
+  <a href="https://github.com/moeuu/RadInterAct/releases">Releases ↗</a>
+</div></footer>
+</body>
+</html>

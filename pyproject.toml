@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "radinteract"
-version = "0.1.0"
+version = "1.0.0"
 description = "Scene-consistent radiological measurement and robotic intervention simulation"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -20,6 +20,13 @@ dependencies = [
   "scipy>=1.14,<2",
   "trimesh>=4.6,<5",
 ]
+
+[project.urls]
+Homepage = "https://moeuu.github.io/RadInterAct/"
+Documentation = "https://moeuu.github.io/RadInterAct/guide.html"
+Repository = "https://github.com/moeuu/RadInterAct"
+Issues = "https://github.com/moeuu/RadInterAct/issues"
+Changelog = "https://github.com/moeuu/RadInterAct/releases"
 
 [project.scripts]
 radcounter-validate = "radcounter.core.cli:validate_main"

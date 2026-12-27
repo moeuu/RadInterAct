@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a reproducible simulator or documentation problem.
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What did you expect, and what happened?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal steps
+      description: Include the command, scenario and seed if applicable. Omit sensitive site information and private assets.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and environment
+      description: Tag or commit, OS, Python and, if relevant, Isaac Sim, GPU, Embree or ROS 2.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relevant output or screenshot
+      description: Remove credentials, personal paths and confidential data before posting.

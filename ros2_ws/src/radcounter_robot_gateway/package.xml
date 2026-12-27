@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>radcounter_robot_gateway</name>
-  <version>0.2.0</version>
+  <version>1.0.0</version>
   <description>Nav2, MoveIt 2, gripper, and Isaac command orchestration for RadInterAct.</description>
-  <maintainer email="morita@example.com">Eiji Morita</maintainer>
+  <maintainer email="73044090+moeuu@users.noreply.github.com">Eiji Morita</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>action_msgs</exec_depend>

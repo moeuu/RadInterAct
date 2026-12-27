@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+<title>RadInterAct</title>
+<rect width="48" height="48" rx="12" fill="#ffcf32"/>
+<g fill="#0c2025">
+<circle cx="24" cy="24" r="4"/>
+<path id="vane" d="M6.5 24a17.5 17.5 0 0 1 8.75-15.155l5.25 9.093A7 7 0 0 0 17 24Z"/>
+<use href="#vane" transform="rotate(120 24 24)"/>
+<use href="#vane" transform="rotate(240 24 24)"/>
+</g></svg>

@@ -1,193 +1,97 @@
+<div align="center">
+
+<img src="docs/media/mark.svg" alt="" width="70">
+
 # RadInterAct
 
-RadInterAct is a scene-consistent platform for evaluating radiological
-measurement and robot-executed countermeasures. Rendering, physical interaction,
-radiation paths, source state, and detector observations share one mutable USD
-scene while simulator-only state remains inaccessible to estimators and planners.
+**Radiation surveys and robotic cleanup in a shared 3D scene**
 
-See the [multisite experiment](validation/isonees/REPRODUCE.md) for the
-robot task, contact and placement comparisons, and a separate Geant4
-calculation on the resulting source and material states. The
-[native solver](native/src/photon_transport.hpp) and
-[Python interface](radcounter/core/radiation/multiple_scatter.py) implement
-multiple scattering.
+[Project website](https://moeuu.github.io/RadInterAct/) · [Documentation](https://moeuu.github.io/RadInterAct/guide.html) · [Watch the demo](https://moeuu.github.io/RadInterAct/#demo) · [Release notes](https://github.com/moeuu/RadInterAct/releases)
 
-The repository has three layers:
+[![Core CI](https://github.com/moeuu/RadInterAct/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/moeuu/RadInterAct/actions/workflows/ci.yml)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-356f98)](pyproject.toml)
+[![Isaac Sim 6.0.1](https://img.shields.io/badge/Isaac%20Sim-6.0.1-537d00)](docs/isaac-workflow.md)
+[![License BSD 3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-176657)](LICENSE)
 
-- `radcounter.core`: Isaac Sim-independent models, radiation calculations,
-  configuration, logging, estimation, planning, and workflow code.
-- `radcounter.radiation.native`: C++17/Embree/pybind11 transport backend.
-- `radcounter.isaac`: Isaac Sim 6.0.1 integration, USD, UI, robots, and optional
-  ROS 2 bridge.
+<a href="https://moeuu.github.io/RadInterAct/#demo"><img src="docs/media/preview.gif" alt="The robot wipes an irregular deposit, transfers the recovered material, and carries a shield." width="760"></a>
 
-## Python environment
+[**Play the 55-second video with survey data**](https://moeuu.github.io/RadInterAct/#demo) · [MP4](https://github.com/moeuu/RadInterAct/releases/download/v1.0/four-rooms.mp4) · [Full simulator view](docs/media/console.jpg)
 
-Python dependencies are managed only with [uv](https://docs.astral.sh/uv/).
+</div>
+
+RadInterAct simulates how a robot changes the radiation field it measures.
+A wipe moves activity from the contacted surface to the pad. That material
+keeps emitting while the robot carries it. Once the robot places a shield,
+the next survey uses the geometry where the shield settled.
+
+## Highlights
+
+- **Contact and transfer.** Use the same surface triangles for contact and emission. Follow residual contamination, a loaded tool and its handoff to a collection case.
+- **Photon transport.** Choose a point model, direct transmission through material geometry, or multiple scattering with energy-dependent detector response.
+- **Robot execution.** Run articulated robots in NVIDIA Isaac Sim, load custom environments and connect optional ROS 2 controllers.
+- **Repeatable comparisons.** Vary contact and shield placement independently. Compare expected rates with sampled counts at fixed probes and check transport against Geant4.
+
+## Quick start
+
+For the CPU example, use Git and [uv](https://docs.astral.sh/uv/getting-started/installation/). The project uses Python 3.12. You can start without Isaac Sim, a GPU or ROS.
 
 ```bash
-uv sync --all-groups
+git clone https://github.com/moeuu/RadInterAct.git
+cd RadInterAct
+uv sync --locked
 uv run radcounter-validate configs/scenarios/analytic_free_space.yaml
 uv run radcounter-headless configs/scenarios/analytic_free_space.yaml
-uv run radcounter-import-environment configs/environments/vertical_slice_import.yaml
-uv run radcounter-experiments --case analytic_radiation_validation --seed 42
-uv run python -m pytest
 ```
 
-Do not install project dependencies with `pip` into the system interpreter.
+Open `outputs/analytic_free_space/seed-20260714/measurements.json`. For the
+synthetic point source, the expected total rate drops from about **79.97 to
+20.29 counts/s** when the detector moves from 1 m to 2 m. The file also
+includes the counts sampled over each 10-second window.
+[Change the detector distance](https://moeuu.github.io/RadInterAct/guide.html#first-run) or
+[set up the robot GUI](https://moeuu.github.io/RadInterAct/guide.html#isaac).
 
-## Multiple photon scattering
+## Documentation
 
-The bundled interactive scene includes energy-changing photon transport.
-The interaction table spans 5–3,000 keV for air, water, concrete, aluminum,
-steel and lead. Each detector also needs its own response over the input
-range. The [response matrix loader](docs/radiation_model.md#measured-response-matrices)
-accepts calibrated pulse spectra and user-selected thresholds.
-Rebuild the native extension with `./scripts/build_native.sh`. Use
-`./scripts/run_app.sh --photon-transport multiple_scatter --scatter-histories 32768`
-for a higher history budget. Use `--photon-transport uncollided` for the same
-finite detector aperture and media with collisions turned off. The original
-point model remains available as `--photon-transport primary_only`.
-Scripted workflows keep their configured mode.
+| Start here | Guides and examples |
+| --- | --- |
+| Run a simulation | [Installation and first run](https://moeuu.github.io/RadInterAct/guide.html) · [Scenarios](docs/scenarios.md) · [Experiment cases](docs/experiments.md) |
+| Work with robots | [Isaac Sim workflow](docs/isaac-workflow.md) · [Robot physics](docs/robot-physics.md) · [Camera views](docs/robot-monitoring.md) · [Control](docs/robot-control.md) |
+| Build a scene | [Import geometry](docs/environment-import.md) · [Large environments](docs/large-environments.md) · [Robot models](docs/generic-robots.md) · [System profiles](docs/system-profiles.md) |
+| Model a detector | [Radiation and units](docs/radiation_model.md) · [Embree](docs/native-embree.md) · [Detector integration](docs/detector-integration.md) · [Sensor rigs](docs/robot-sensor-rigs.md) |
+| Connect a controller | [ROS 2 Jazzy](docs/ros2.md) · [Gateway](docs/ros-motion-gateway.md) · [Local language interface](docs/natural-language-control.md) |
+| Evaluate an intervention | [Reproduce the multi-site experiment](validation/isonees/REPRODUCE.md) · [Validation](docs/validation.md) · [Water washing](docs/water-decontamination.md) |
 
-## External 3D environments
+The Python core lives in [`radcounter/core`](radcounter/core), the C++17
+transport backend in [`native`](native), and the Isaac Sim extensions in
+[`source/extensions`](source/extensions). The package and command names retain
+`radcounter` for compatibility. Estimators and planners receive public
+observations and belief states. The simulator owns the source truth.
 
-The Isaac window and import CLI accept USD, glTF/GLB, OBJ, STL, PLY, DAE,
-3MF, SDF/Gazebo world, URDF/Xacro, STEP/IGES/BREP CAD, and PCD/XYZ point-cloud
-environments. Geometry is normalized to metre, right-handed, Z-up coordinates
-and shared by rendering, PhysX collision, and Embree attenuation. Proprietary
-formats can use a no-shell external converter or an importer plugin. See
-`docs/environment-import.md`; CAD tessellation uses the `cad` uv group.
+## Four-room example
 
-Complete runtime compositions are selected independently from a system catalog:
+| Survey | Wipe | Handoff | Shield |
+| :---: | :---: | :---: | :---: |
+| ![Survey robot in room 3](docs/media/survey.jpg) | ![Pad contacting the wall](docs/media/wipe.jpg) | ![Robot above the case](docs/media/handoff.jpg) | ![Raised screen in room 4](docs/media/shield.jpg) |
 
-```bash
-uv run radcounter-system list
-uv run radcounter-system activate --profile fukushima-packbot
-radcounter-app
-uv run radcounter-system activate --profile vertical-slice
-```
+In [this recording](https://moeuu.github.io/RadInterAct/#demo), the expected rate at the wall falls from **548.11 to 57.87 counts/s** on the first delivery. At the same time, the rate by the case rises from **2.17 to 178.72 counts/s**. The monitor records a smaller change again when the screen is placed. [Download the five surveys](docs/media/surveys.csv).
 
-The Operations window exposes the same catalog as ordinary preset,
-environment, robot, and detector selectors, so no command or file path is
-required for normal switching. The LLM instruction area remains a separate
-robot-task control. The Fukushima Daiichi profile fetches the pinned CC BY 4.0
-SolidWorks source and converts it directly to USD on Linux with Isaac Sim's
-bundled HOOPS converter; see `docs/system-profiles.md`.
+These are simulated measurements for one configuration. Geant4 comparisons use the same realized sources, geometry and detector response. Physical removal and detector performance require separate calibration. Use the examples for research, not for radiological safety decisions.
 
-The experiment command writes the required manifest, resolved configuration,
-JSONL events, Parquet tables, metrics, NPZ maps, snapshots directory, and HTML
-report under `outputs/<scenario>/<timestamp>_<run_id>/`.
+## Releases
 
-## External runtimes
+[**v1.0**](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) is the first tagged source release. See the [changelog](docs/CHANGELOG.md) for the included components. The [GUI setup](https://moeuu.github.io/RadInterAct/guide.html#isaac) targets Ubuntu 24.04, Isaac Sim 6.0.1 and Embree 4. ROS 2 Jazzy is optional.
 
-The target runtime is Ubuntu 24.04, Isaac Sim 6.0.1, Embree 4, and ROS 2 Jazzy.
-Those runtimes are optional for the pure Python core. This development host uses:
+## Contributors
 
-- Isaac Sim 6.0.1.0: `~/.local/isaacsim/6.0.1-uv` (dedicated `uv.lock`)
-- Embree 4.3.0: `~/.local/embree/4.3.0/usr`
-- ROS 2 Jazzy 2026-06-18: `~/.local/ros2/jazzy`
+Maintained by [Eiji Morita (@moeuu)](https://github.com/moeuu). Contributions to scenarios, detector models, documentation and tests are welcome.
 
-```bash
-source scripts/host_env.sh
-./scripts/build_native.sh
-./scripts/build_ros2.sh
-uv run python scripts/audit_host_gates.py --require-all
-```
+[Contributing guide](CONTRIBUTING.md) · [Report a bug or propose a feature](https://github.com/moeuu/RadInterAct/issues/new/choose) · [Contributor history](https://github.com/moeuu/RadInterAct/graphs/contributors)
 
-Isaac Sim requires the user to review and accept NVIDIA's Omniverse EULA. The
-launch script never accepts it implicitly. After acceptance, launch with
-`OMNI_KIT_ACCEPT_EULA=YES ./scripts/run_isaac.sh`.
+## Citation and license
 
-## Articulated GUI workflow
+Use [CITATION.cff](CITATION.cff) to cite the software. Include the release tag,
+scenario and seed when reporting results.
 
-The GUI workflow loads NVIDIA's Clearpath Ridgeback + Franka Panda and Nova
-Carter assets. It drives real articulation and wheel joints, solves the
-seven-axis arm with Lula IK, closes the physical gripper before attaching a
-payload constraint, and performs contact-driven decontamination. Shield
-placement/correction, contaminated-drum relocation/disposal, and obstacle
-relocation all use the same base-arm-gripper sequence. Direct USD pose edits are
-available for separately labeled `kinematic_scene_edit` experiments, but are
-never accepted as `physical_robot_execution` evidence.
-
-```bash
-export OMNI_KIT_ACCEPT_EULA=YES RADCOUNTER_HOST_ENV_NO_ROS=1
-source scripts/host_env.sh
-uv run --project "$RADCOUNTER_ISAAC_ROOT" --locked python scripts/run_gui.py
-```
-
-Use `--headless --no-keep-open --phase-hold-s 0` for a noninteractive gate. The
-complete public audit is written to `artifacts/gui-validation/latest.json`.
-The visible GUI is capped at 60 FPS by default to avoid consuming a full GPU
-while idle. Override it with `--max-fps 30`, or use `--max-fps 0` to remove the
-cap.
-
-The viewport keeps one active robot explicit in a top status bar and provides
-one-click follow/onboard views, a 12 FPS building overview, through-wall robot
-beacons, routes, targets, measurement locations, and contact-derived
-decontamination progress. Only the main viewport is rendered; selecting an
-onboard view switches that viewport instead of rendering every robot camera.
-See `docs/robot-monitoring.md`.
-
-## Local natural-language application
-
-The interactive application accepts English instructions, maps
-them to a strict allowlist, previews physical operations, and executes them
-through the existing workflow boundary. Release builds own a bundled
-`llama.cpp` sidecar and an official Qwen3-4B GGUF model; users do not install
-Ollama, PyTorch, or a Python inference SDK.
-
-Complex instructions can sequence up to 24 logical steps, tour every feasible
-measurement station, run bounded multi-pass irregular-surface decontamination
-against public removal/remaining/coverage conditions, and place then reposition
-physical shield panels at host-derived source-line fractions. Every physical
-attempt is revalidated against the live scene and remains confirmation-gated.
-
-```bash
-./scripts/build_llama_runtime.sh
-uv run python scripts/fetch_llm_model.py
-OMNI_KIT_ACCEPT_EULA=YES ./scripts/run_app.sh
-```
-
-Isaac Sim remains a user-installed prerequisite and is never redistributed by
-the OSS package. After initial setup, `radcounter-app` or the optional desktop
-entry launches the simulator and private local model as one application. See
-`docs/natural-language-control.md` for runtime layout, safety policy, hardware
-fallbacks, and packaging details.
-
-## Safety boundary
-
-Estimator and planner APIs accept `BeliefState` and public observations only.
-`TruthState` is owned by the simulator/action execution boundary and must never
-be passed to those APIs. Countermeasure effectiveness is learned from a new
-measurement, not by reading the truth delta.
-
-## Status
-
-Milestone implementation status is tracked in `docs/CHANGELOG.md`. A file or
-interface scaffold is not evidence that its milestone acceptance criteria pass.
-
-## Large environments and arbitrary robots
-
-Large sites can be preprocessed into spatial tiles and deterministic LOD payloads with `uv run radcounter-build-large-environment`. Isaac loads only a bounded working set around robot and detector focus points; radiation source-detector segments pin every intersected tile at LOD0. See `docs/large-environments.md`.
-
-Robot fleets are described in YAML and may reference USD, URDF, Xacro, or MJCF assets. The Isaac adapter imports them into a content-addressed USD cache and exposes named position, velocity, effort, base-twist, gripper, and optional Lula IK commands through one controller. See `docs/generic-robots.md` and `configs/robots/fleet.example.yaml`.
-
-## Robot input
-
-The same robot can be controlled from WASD/QE keyboard input, a gamepad, the in-simulator control window, localhost command messages, or an autonomous callback. A TTL-based priority mux applies emergency and manual commands before autonomous commands and stops the base when an input expires. See `docs/robot-control.md` and use `uv run radcounter-robot-command` for external commands.
-
-## Water decontamination
-
-Pressure-water washing models nozzle flow, pressure, cone geometry, standoff, incidence, washability, clean-water inventory, wastewater capacity, activity recovery, runoff redeposition, and environmental discharge. The same Isaac scene supports `--method water` and displays both activity and surface wetness. See `docs/water-decontamination.md`.
-
-## Detector arrays
-
-Synchronized arrays can mix omnidirectional survey meters, spectrometers, dose meters, neutron counters, directional collimators, coded-aperture imagers, Compton cameras, and custom detector plugins. CSV/YAML response descriptors and external reading buffers make laboratory and hardware detectors connect through the same schema. See `docs/detector-integration.md`.
-
-The rotating-shield detector has two explicit modes. The physical mode in
-`configs/detectors/rotating_shield_counter.physical.synthetic.yaml` rotates
-material-tagged USD shielding, synchronizes Embree, and evaluates the common
-detector-response path at every actual posture. The response-mask configuration
-is retained only as a separately identified approximation. The physical-mode
-component gate is `tests/isaac/rotating_shield_gate.py` and reports
-`kinematic_scene_edit` evidence, never robot-execution evidence.
+RadInterAct source code is available under the [BSD 3-Clause license](LICENSE).
+Isaac Sim, third-party robot assets, Geant4 data, optional CAD models and local
+inference weights are distributed separately. See the [third-party notices](THIRD_PARTY_NOTICES.md).

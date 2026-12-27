@@ -6,7 +6,7 @@ package_name = "radcounter_robot_gateway"
 
 setup(
     name=package_name,
-    version="0.2.0",
+    version="1.0.0",
     packages=find_packages(),
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
@@ -17,7 +17,7 @@ setup(
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="Eiji Morita",
-    maintainer_email="morita@example.com",
+    maintainer_email="73044090+moeuu@users.noreply.github.com",
     description="Nav2/MoveIt/Isaac countermeasure gateway",
     license="Apache-2.0",
     entry_points={

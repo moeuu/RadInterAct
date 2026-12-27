@@ -1,6 +1,21 @@
 # Changelog
 
-## Natural-language application control
+## [1.0.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-27
+
+First tagged release. The Python package, both Isaac extensions and the ROS 2 packages share version 1.0.0.
+
+- A Python 3.12 core with a CPU example for comparing detector readings at two distances.
+- Contact-driven wiping on irregular surface deposits, transfer to a collection case and shield placement in Isaac Sim.
+- Direct and scattered photon transport with Embree, material geometry and energy-dependent detector response.
+- [Three-facility study](../validation/isonees/REPRODUCE.md) with matched robot executions and Geant4 transport comparisons.
+- [Documentation](https://moeuu.github.io/RadInterAct/guide.html) and a [four-room recording](https://moeuu.github.io/RadInterAct/#demo) with per-stage readings.
+
+The source release keeps the `radcounter` import and command names. Isaac Sim,
+its robot assets, Geant4 datasets and optional language models are separate downloads.
+
+## Development history before 1.0
+
+### Natural-language application control
 
 - Added English command interpretation through a bundled,
   loopback-only llama.cpp sidecar and Qwen3-4B GGUF model.
@@ -12,7 +27,7 @@
 - Added CPU/Vulkan/CUDA runtime packaging, verified model installation, a single app
   launcher, and a Linux desktop entry while keeping Isaac Sim user-installed.
 
-## Unreleased
+### Core simulator and integrations
 
 - Created the uv-managed independent RadInterAct repository.
 - Added Milestone 0 configuration, logging, manifest, CI, and extension
