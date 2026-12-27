@@ -51,12 +51,12 @@ Run the following in the same output directory. Choose only the outputs you need
 
 ```bash
 blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --replay
-blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --wireframe --frames 81 --width 1440 --samples 10 --output wire
-blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --width 1440 --samples 12 --output frames
+blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --wireframe --frames 81 --width 1920 --samples 10 --output wire
+blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --width 1920 --samples 16 --output frames
 ffmpeg -framerate 24 -i frames/%04d.png -an -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart inspection.mp4
 ```
 
-For a quick look, add `--frames 81 161 275 386 496` to the Cycles command. For the continuous RTX movie, use `native/%04d.png` and `viewport.mp4` in the FFmpeg command. Each full frame sequence uses about 1 GB before encoding. The 24 fps playback rate describes simulation time.
+For a quick look, add `--frames 81 161 275 386 496` to the Cycles command. For the continuous RTX movie, use `native/%04d.png` and `viewport.mp4` in the FFmpeg command. Allow about 2 GB per 1080p sequence before encoding. The 24 fps playback rate describes simulation time.
 
 ## Interpreting the trace
 

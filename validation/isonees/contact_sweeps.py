@@ -453,7 +453,7 @@ def attempt(app, folder, args):
                 raise RuntimeError("arm failed to enter storage")
             if setup.recovery == "drop" and x == 12.40:
                 try:
-                    handler.deposit_pad()
+                    handler.deposit_idealized_pad()
                 except ValueError as exc:
                     if "outside receiver" not in str(exc):
                         raise
@@ -463,7 +463,7 @@ def attempt(app, folder, args):
                 else:
                     raise ValueError("release unexpectedly accepted during failure contrast")
         record()
-        delivered = handler.deposit_pad()
+        delivered = handler.deposit_idealized_pad()
         np.testing.assert_allclose(delivered, report.removed_activity_bq)
         milestones["released"] = int(world.current_time_step_index)
         deposited = True

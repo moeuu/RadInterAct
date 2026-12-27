@@ -82,17 +82,26 @@ Its layout and readings are synthetic.
 
 ## Four-room example
 
-<a href="https://moeuu.github.io/RadInterAct/#demo"><img src="docs/media/preview.gif" alt="The robot wipes an irregular deposit, transfers the recovered material, and carries a shield." width="760"></a>
+<a href="https://moeuu.github.io/RadInterAct/#demo"><img src="docs/media/exchange.webp" alt="The arm releases a cartridge in one bay and picks up a clean one from the cradle." width="760"></a>
 
-[**Play the 55-second video with survey data**](https://moeuu.github.io/RadInterAct/#demo) · [MP4](https://github.com/moeuu/RadInterAct/releases/download/v1.0/four-rooms.mp4) · [Full simulator view](docs/media/console.jpg)
+[**Watch the four-room mission in 1080p**](https://moeuu.github.io/RadInterAct/#demo) · [MP4](https://moeuu.github.io/RadInterAct/media/four-rooms.mp4) · [Run the physical exchange](examples/pad_exchange) · [Five surveys](docs/media/surveys.csv)
 
-| Survey | Wipe | Handoff | Shield |
+| Wipe | First delivery | Shield | Second delivery |
 | :---: | :---: | :---: | :---: |
-| ![Survey robot in room 3](docs/media/survey.jpg) | ![Pad contacting the wall](docs/media/wipe.jpg) | ![Robot above the case](docs/media/handoff.jpg) | ![Raised screen in room 4](docs/media/shield.jpg) |
+| ![Pad on the wall](docs/media/wipe.jpg) | ![First cartridge inside the case](docs/media/handoff.jpg) | ![The robot carries the screen](docs/media/shield.jpg) | ![Both cartridges in separate bays](docs/media/repeat.jpg) |
 
-In [this recording](https://moeuu.github.io/RadInterAct/#demo), the expected rate at the wall falls from **548.11 to 57.87 counts/s** on the first delivery. At the same time, the rate by the case rises from **2.17 to 178.72 counts/s**. The monitor records a smaller change again when the screen is placed. [Download the five surveys](docs/media/surveys.csv).
+The rover carries a loaded cartridge to a powered sliding lid. The cartridge
+falls under gravity. The simulator keeps the activity on it until the whole
+cartridge is inside and stable against the case floor. After placing a shield,
+the arm picks up a separate clean cartridge and returns to the wall.
 
-These are simulated measurements for one configuration. Geant4 comparisons use the same realized sources, geometry and detector response. Physical removal and detector performance require separate calibration. Use the examples for research, not for radiological safety decisions.
+In this run the wall retains **0.35 MBq** of the original 20 MBq. The two
+cartridges hold **19.65 MBq** in total. The interactive measurements come
+from five recorded states of this demonstration. The [archived study](validation/isonees/REPRODUCE.md)
+uses an ideal handoff and has separate results.
+
+These examples use synthetic detector responses and removal coefficients.
+They are intended for simulation research and have no radiological safety calibration.
 
 ## Releases
 

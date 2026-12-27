@@ -304,7 +304,7 @@ def prepare(app, args, folder):
     return cfg, stage
 
 
-def setup(app, args, folder, *, controller=None, tool=None):
+def setup(app, args, folder, *, controller=None, tool=None, exchange=None):
     from isaacsim.core.api import World
     from isaacsim.core.prims import SingleArticulation
     from isaacsim.robot.wheeled_robots.robots import WheeledRobot
@@ -319,6 +319,8 @@ def setup(app, args, folder, *, controller=None, tool=None):
     from scripts.run_gui_validation import _GuiStepper
 
     cfg, stage = prepare(app, args, folder)
+    if exchange is not None:
+        exchange.author(stage, cfg)
     if getattr(args, "wheel_reports", False):
         from wheel_observer import enable_reports
 
@@ -342,7 +344,7 @@ def setup(app, args, folder, *, controller=None, tool=None):
     carter.set_initial_pose(cfg.measurement_spawn_m)
     handler = (tool or ContactDrivenDecontaminator)(
         stage,
-        cfg.decon_tool_path,
+        cfg.decon_tool_path if exchange is None else exchange.pads[0],
         cfg.decon_surface_path,
         DecontaminationConfig(
             footprint_points_local_m=tuple(
@@ -358,6 +360,8 @@ def setup(app, args, folder, *, controller=None, tool=None):
         ),
     )
     handler.prepare_wipe_receiver()
+    if exchange is not None:
+        exchange.connect(handler, rover)
     cfg_data = RuntimeConfiguration.from_json(
         ROOT / "configs/scenarios/vertical_slice.runtime.json"
     )
@@ -562,7 +566,7 @@ def run(app, args, folder):
             if not move.success:
                 return "wrist"
         try:
-            deposited = handler.deposit_pad()
+            deposited = handler.deposit_idealized_pad()
         except ValueError as exc:
             note("gate", str(exc))
             return "transfer"

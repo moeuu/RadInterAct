@@ -8,7 +8,14 @@ Isaac Sim assets, Geant4 data, original run archives and movies are external.
 ## What is compared
 
 The same irregular surface triangles supply the contact and emission sites.
-Until handoff, removed activity travels with the pad. The transport calculation
+Until handoff, removed activity travels with the pad. For this study the
+projected emitter must enter the 178.4 mm square gate within 1.2 m above
+the case center. This is the prescribed ideal handoff in the archived
+protocol. Use the [physical exchange example](../../examples/pad_exchange)
+for separate rigid cartridges, a driven cover and contact-confirmed storage.
+The two runs have different case geometry and measurement files.
+
+The transport calculation
 uses the pose of the frame, handle and lead sheet after release.
 
 | Code | Configuration | Initial conditions |

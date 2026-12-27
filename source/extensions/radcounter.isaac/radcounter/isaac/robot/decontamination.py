@@ -105,6 +105,7 @@ class ContactDrivenDecontaminator:
 
         self.stage = stage
         self.tool_path = tool_path
+        self.exchange = None
         self.surface_path = surface_path
         self.config = config or DecontaminationConfig()
         self._query = omni.physx.get_physx_scene_query_interface()
@@ -358,6 +359,11 @@ class ContactDrivenDecontaminator:
 
         if dt_s <= 0:
             raise ValueError("dt_s must be positive")
+        if self.exchange is not None and (
+            not self.exchange.latched or not self.exchange.attached()
+            or self.tool_path != self.exchange.pads[self.exchange.index]
+        ):
+            raise ValueError("treatment requires a latched cartridge")
         samples, center, axis = self._tool_samples()
         speed = (
             0.0
@@ -530,8 +536,47 @@ class ContactDrivenDecontaminator:
             raise ValueError("incompatible retained activity")
         activity.Set(value + amount_bq)
 
+    def mount_pad(self, path: str) -> None:
+        """Switch contact sampling to a physically latched, clean cartridge."""
+        from pxr import UsdPhysics
+
+        if (self.exchange is None or not self.exchange.latched or not self.exchange.attached()
+                or path != self.exchange.pads[self.exchange.index]):
+            raise ValueError("cartridge is not latched")
+        prim = self.stage.GetPrimAtPath(path)
+        stored = self.stage.GetPrimAtPath(path + "/StoredActivity")
+        retained = self.stage.GetPrimAtPath(path + "/RetainedActivity")
+        if not stored or stored.GetAttribute("rad:source:activityBq").Get() != 0 or (
+            retained and retained.GetAttribute("rad:source:activityBq").Get() != 0
+        ):
+            raise ValueError("the replacement cartridge must be clean")
+        collider = pad_collision(self.stage, prim)
+        if not collider or not UsdPhysics.RigidBodyAPI(prim):
+            raise ValueError("a cartridge needs a rigid contact surface")
+        if self.stage.GetPrimAtPath(self.pad_source_path).GetAttribute(
+            "rad:source:activityBq"
+        ).Get():
+            raise ValueError("the previous cartridge still holds activity")
+        self.pad_contact = PhysxPadContact(collider.GetPath(), self.surface_path)
+        self.tool_path = path
+        self._previous_center = None
+        self.prepare_wipe_receiver()
+
     def deposit_pad(self) -> float:
-        """Transfer a held inventory only once, inside the open receiver mouth."""
+        """Only credit a released cartridge supported inside its open receiver."""
+        exchange = self.exchange
+        if (self.config.transfer_mode != "carry_to_waste"
+                or exchange is None or exchange.stage != self.stage):
+            raise ValueError("wrong receiver or transfer mode")
+        exchange.require_seated(self.tool_path)
+        pad = self.stage.GetPrimAtPath(self.pad_source_path)
+        stored = self.stage.GetPrimAtPath(self.tool_path + "/StoredActivity")
+        amount = self._move_inventory(pad, stored)
+        exchange.commit()
+        return amount
+
+    def deposit_idealized_pad(self) -> float:
+        """Prescribed position gate for reproducing the archived study only."""
         from pxr import Gf, UsdGeom
 
         if self.config.transfer_mode != "carry_to_waste" or self._wipe_receiver:
@@ -550,6 +595,12 @@ class ContactDrivenDecontaminator:
         if not (max(abs(local[0]), abs(local[1])) <= half and
                 0 <= position[2] - center[2] <= 1.20):
             raise ValueError("pad outside receiver")
+        if self.stage.GetPrimAtPath(self.tool_path + "/StoredActivity"):
+            raise ValueError("an exchange cartridge requires physical seating")
+        return self._move_inventory(pad, waste)
+
+    @staticmethod
+    def _move_inventory(pad, waste) -> float:
         isotope_key = "rad:source:isotopeId"
         if pad.GetAttribute(isotope_key).Get() != waste.GetAttribute(isotope_key).Get():
             raise ValueError("receiver isotope differs from pad")

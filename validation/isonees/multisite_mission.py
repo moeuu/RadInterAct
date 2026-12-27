@@ -420,7 +420,7 @@ def run(app, args, folder):
             if not move.success:
                 return "wrist"
         try:
-            received = pad.deposit_pad()
+            received = pad.deposit_idealized_pad()
         except ValueError as error:
             note("gate", str(error))
             return "transfer"

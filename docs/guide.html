@@ -90,7 +90,7 @@ export PYTHONPATH="$PWD:$PWD/build/native/python${PYTHONPATH:+:$PYTHONPATH}"</co
     <p>After reviewing and accepting NVIDIA’s license terms for the installation, launch the interactive example. The asset loader needs access to the robot models. For a local asset root, append <code>--robot-assets-root /path/to/assets</code> where that directory contains <code>Isaac/Robots</code>.</p>
     <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>OMNI_KIT_ACCEPT_EULA=YES uv run --project "$RADCOUNTER_ISAAC_ROOT" --locked \
   python scripts/run_gui.py --photon-transport multiple_scatter</code></pre></div>
-    <p>Use the <strong>Operations</strong> window to choose a profile and the camera controls to follow a robot. The <a href="./#demo">recorded four-room mission</a> uses a dedicated study configuration and camera overlay.</p>
+    <p>Use the <strong>Operations</strong> window to choose a profile and the camera controls to follow a robot. The screenshot shows the archived four-room study. The <a href="#experiment">current demonstration</a> has a powered lid and detachable cartridges.</p>
     <img src="media/console.jpg" alt="Four-room study view showing the robot carrying the screen, wheel motion, floor plan and detector readings" width="1856" height="1044" loading="lazy">
     <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/isaac-workflow.md">Isaac workflow</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-monitoring.md">Monitoring and cameras</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/natural-language-control.md">Optional local commands</a></p>
     <h2 id="transport">Choose the photon calculation</h2>
@@ -111,10 +111,10 @@ source install/setup.bash
 ros2 interface show radcounter_msgs/action/ExecuteRobotTask</code></pre></div>
     <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/generic-robots.md">Robot import</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-control.md">Robot input</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros2.md">ROS 2 interfaces</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros-motion-gateway.md">Motion gateway</a></p>
     <h2 id="gallery">Inspection gallery</h2>
-    <p>Follow a six-wheel inspection rover along an 8.99 m route. The <a href="./#inspection">two videos</a> share a 24-second clock. Switch between the Isaac Sim RTX viewport and a five-camera Blender Cycles replay. The replay uses the chassis and wheel poses recorded in PhysX.</p>
+    <p>Follow a six-wheel inspection rover along an 8.99 m route. The <a href="./#inspection">two 1080p videos</a> share a 24-second clock. Switch between the Isaac Sim RTX viewport and a five-camera Blender Cycles replay. The replay uses the chassis and wheel poses recorded in PhysX.</p>
     <div class="cutaway">
-      <img src="media/inspection.jpg" width="1440" height="810" alt="The rover on the steel floor with service pipes and electrical cabinets behind it" loading="lazy">
-      <img src="media/mesh.jpg" width="1440" height="810" alt="Triangle edges of the corridor in blue, the rover in orange and the wheels in yellow" loading="lazy">
+      <img src="media/inspection.jpg" width="1920" height="1080" alt="The rover on the steel floor with service pipes and electrical cabinets behind it" loading="lazy">
+      <img src="media/mesh.jpg" width="1920" height="1080" alt="Triangle edges of the corridor in blue, the rover in orange and the wheels in yellow" loading="lazy">
       <input type="range" min="0" max="100" value="42" aria-label="Percentage of wireframe visible">
     </div>
     <p>Drag the divider to inspect the same frame at 3.375 s. The wireframe shows rendering geometry. The collision and photon models use simpler shapes.</p>
@@ -124,11 +124,14 @@ ros2 interface show radcounter_msgs/action/ExecuteRobotTask</code></pre></div>
     <p class="note">The corridor is fictional. <a href="https://photo.tepco.co.jp/date/2014/201406-j/140620-01j.html">TEPCO’s Unit 3 photographs</a> informed the ducts, weathered drums and debris. All geometry and source locations were created for the simulation. The readings do not represent site measurements.</p>
     <p><a href="https://github.com/moeuu/RadInterAct/tree/main/examples/inspection_gallery">Build the scene and reproduce the drive</a> · <a href="media/inspection.csv" download>Detector trace (CSV)</a> · <a href="media/viewport.mp4">Isaac Sim MP4</a> · <a href="media/inspection.mp4">Cycles MP4</a></p>
     <h2 id="experiment">Four-room example</h2>
-    <p>The <a href="./#surveys">interactive readings</a> come from one recorded Isaac Sim run. Configuration F, seed 6701, uses the baseline contact and release targets. The screen travels from room 4 to room 1. The video contains accelerated excerpts from that run, with the camera viewport isolated from the interface.</p>
-    <p>The <a href="media/surveys.csv" download>CSV</a> contains five 20-second surveys. Columns R, W and P refer to the work surface, collection case and a remote monitor. Rates are window averages in counts/s. The sampled counts are separate observations. Wall, pad and case activity are in MBq.</p>
-    <p>At the monitor, placement reduces the expected rate from 13.22 to 12.21 counts/s, even though the sampled counts increase from 242 to 256. A single observation can move in the opposite direction from the expected rate.</p>
-    <p>Follow the <a href="https://github.com/moeuu/RadInterAct/blob/main/validation/isonees/REPRODUCE.md">reproduction instructions</a> for matched missions in three facilities. Geant4 evaluates transport with the same source and material states. The example uses a prescribed removal law and synthetic efficiencies.</p>
-    <p class="note">This research software does not establish physical removal performance, calibrate a real detector or determine worker dose.</p>
+    <p>The <a href="./#demo">46.5-second replay</a> follows one Isaac Sim run with a two-bay collection case (seed 6701). The robot opens a powered slide, lowers the pad and releases the cartridge. Each drop and the spare pickup play at simulation speed. Travel and cleaning are condensed. The 1080p replay uses the measured rigid-body transforms and the same irregular deposit that the pad contacted.</p>
+    <p>The robot can only transfer the load after the entire cartridge is inside its bay and the floor supports it for 18 consecutive quiet physics steps. Until then, the radiation source follows the cartridge. The gripper engages a separate clean cartridge after shield placement. <a href="https://github.com/moeuu/RadInterAct/tree/main/examples/pad_exchange">Run this mission or the short station test.</a></p>
+    <p>To try the exchange without the long drive, start in the project root with the <a href="#isaac">Isaac environment above</a>. Choose a new output directory on each run. Omit <code>--bench</code> for the full mission.</p>
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>"$RADCOUNTER_ISAAC_ROOT/.venv/bin/python" scripts/run_gui.py --pad-exchange --bench \
+  --asset-root "$RADCOUNTER_ISAAC_ROOT/assets" --output-directory outputs/station</code></pre></div>
+    <p>The <a href="media/surveys.csv" download>five surveys</a> are calculations on recorded states. R, W and P refer to the work surface, collection case and remote monitor. Each window holds the state fixed for 20 simulated seconds. The table pairs expected rates with Poisson samples. At P the expected rate falls from 9.68 to 8.78 counts/s on placement and rises to 9.49 after the second delivery.</p>
+    <p>The <a href="https://github.com/moeuu/RadInterAct/blob/main/validation/isonees/REPRODUCE.md">archived three-facility study</a> uses a smaller case and an ideal position gate. Its measurements and Geant4 comparisons cover that earlier configuration. This mechanical demonstration has its own motion and synthetic readings.</p>
+
     <h2 id="help">Troubleshooting</h2>
     <h3>The command is missing</h3>
     <p>Run commands from the repository root with <code>uv run</code>. Check <code>uv run python --version</code> for Python 3.12 and rerun <code>uv sync --locked</code>.</p>

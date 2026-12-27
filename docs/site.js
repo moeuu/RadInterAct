@@ -33,11 +33,11 @@ async function loadExperiment() {
     return [stage, cells.map(Number)];
   }));
   const stages = [
-    ["initial", "The survey robot takes the first reading in room 3.", "All 20 MBq are on the wall. The work probe R has the highest expected rate."],
-    ["held", "The pad sweeps across the irregular surface deposit.", "The pad holds 17.93 MBq. It is still near the wall, so the rate at R remains high."],
-    ["stored", "The arm lowers the loaded pad toward the case.", "The first delivery moves the source away from the wall. The expected rate at W rises from 2.17 to 178.72 counts/s."],
-    ["shield", "The robot carries the raised screen from room 4 for placement in room 1.", "After placement, the expected rate at P falls from 13.22 to 12.21 counts/s. The sampled count rises from 242 to 256 in this particular 20-second window."],
-    ["final", "The robot brings the second load to the shielded case.", "The second delivery leaves 0.34 MBq on the wall. The rate at R is lower than at the start, while the rates at W and P are higher."]
+    ["initial", "The survey rover enters the work area.", "All 20 MBq are on the wall. The work probe R has the highest expected rate."],
+    ["held", "The pad sweeps across the irregular surface deposit.", "The first pad holds 17.83 MBq. It is still near the wall, so the expected rate at R remains high."],
+    ["stored", "The released cartridge lies inside the first compartment.", "The cartridge has settled on the case floor. The expected rate at W rises from 2.14 to 236.02 counts/s between the initial survey and the first delivery."],
+    ["shield", "The robot carries the raised screen from room 4 for placement in room 1.", "After the screen is placed, the expected rate at P falls from 9.68 to 8.78 counts/s. The case still holds the first cartridge."],
+    ["final", "The robot brings the second load to the shielded case.", "The second cartridge brings another 1.82 MBq to the case. The expected rate at P rises to 9.49 counts/s. The wall retains 0.35 MBq."]
   ];
   const buttons = [...experiment.querySelectorAll(".steps button")];
   const frame = document.querySelector("#frame");

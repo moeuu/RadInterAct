@@ -359,15 +359,15 @@ def test_pad_holds_and_moves_source_until_it_enters_receiver():
     tool.prepare_wipe_receiver()
     assert pad.GetAttribute("rad:source:hiddenFromEstimator").Get()
     with pytest.raises(ValueError, match="outside receiver"):
-        tool.deposit_pad()
+        tool.deposit_idealized_pad()
     assert waste.GetAttribute("rad:source:activityBq").Get() == 0
     assert pad.GetAttribute("rad:source:activityBq").Get() == 120.0
     shift.Set((0.7, 0.1, 0.8))
     np.testing.assert_allclose(
         geom.XformCache().GetLocalToWorldTransform(pad).ExtractTranslation(), (0.7, 0.1, 0.78)
     )
-    assert tool.deposit_pad() == 120.0
-    assert tool.deposit_pad() == 0.0
+    assert tool.deposit_idealized_pad() == 120.0
+    assert tool.deposit_idealized_pad() == 0.0
     assert waste.GetAttribute("rad:source:activityBq").Get() == 120.0
     assert pad.GetAttribute("rad:source:activityBq").Get() == 0.0
 

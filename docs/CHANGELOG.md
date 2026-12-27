@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Mechanical pad exchange](../examples/pad_exchange) with driven slides, contact-confirmed storage and pickup of a second cartridge. Four-room and inspection recordings are in 1080p. The archived study now names its ideal handoff explicitly.
+
 - [Inspection gallery](../examples/inspection_gallery) with a six-wheel PhysX rover, an exportable service corridor, a moving detector, synchronized Isaac Sim and path-traced video, and an interactive [mesh comparison](https://moeuu.github.io/RadInterAct/guide.html#gallery).
 
 ## [1.0.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-27

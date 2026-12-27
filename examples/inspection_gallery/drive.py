@@ -164,7 +164,10 @@ def main():
     frames.add_argument("--preview", type=Path, help="Capture the native RTX view at 12 s")
     parser.add_argument("--light-gain", type=float, default=LIGHT_GAIN)
     parser.add_argument("--gui", action="store_true")
+    parser.add_argument("--width", type=int, default=1920, help="RTX viewport width in pixels")
     args = parser.parse_args()
+    if args.width < 320 or args.width % 32:
+        parser.error("choose a 16:9 output width divisible by 32")
     if args.record:
         args.record.mkdir(parents=True, exist_ok=False)
     from isaacsim import SimulationApp
@@ -172,6 +175,9 @@ def main():
     app = SimulationApp(
         {
             "headless": not args.gui,
+            "width": args.width,
+            "height": args.width * 9 // 16,
+            "anti_aliasing": 3,
             "disable_viewport_updates": not (args.gui or args.preview or args.record),
             "enable_crashreporter": False,
             "limit_cpu_threads": 6,

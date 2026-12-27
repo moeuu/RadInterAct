@@ -684,15 +684,23 @@ Apply this rule to manual acquisition, CAD and count-driven workflows.
 
 ## Contact and post-action measurement study
 
-The optional dry mode `carry_to_waste` keeps all removed activity in a
-hidden point emitter 20 mm behind the physical contact face. Its position
-follows that frame. The wall loss equals pad gain until a successful
-`deposit_pad()` transfers the inventory once, inside the designated open
-receiver footprint and between 0 and 1.20 m above its center. A failed
-deposit leaves both inventories unchanged. This ideal retention model does
-not calibrate real pad efficiency. The default instant transfer and the
-discard control remain separate. Check the three inventories on the same
-physics tick. Do not give the controller the private pad activity.
+The optional dry mode `carry_to_waste` keeps removed activity on a point
+20 mm behind the actual contact face, including during free flight. In the
+[mechanical exchange example](../examples/pad_exchange), each cartridge
+is a separate rigid body. The driven cover must reach its open stop. Check
+the coupling pose before removing its joint. Require all corners of the
+cartridge envelope inside the assigned opening, contact impulses against
+its own floor, and 18 consecutive quiet physics steps before transferring
+any inventory. A closed lid, missed release, rim strike without seating or
+interrupted drop must leave the activity on the cartridge. The stored
+emitter stays in that same physical frame. The other cartridge must pass
+alignment and lift checks before enabling a second contact pass.
+
+The archived study calls `deposit_idealized_pad()` for its prescribed
+projection and 0 to 1.20 m height gate. Report that model separately.
+Keep the instant-transfer and discard controls distinct. Check all
+inventories on the same physics tick. Do not give the motion controller
+the private activity or claim a calibrated recovery efficiency.
 
 For the held-out panels, a commanded raster or target is never evidence of
 contact or of final pose. Reweighting a measured exposure map is valid only

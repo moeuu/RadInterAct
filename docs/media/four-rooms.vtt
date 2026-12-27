@@ -1,34 +1,60 @@
 WEBVTT
 
-00:00.000 --> 00:04.960
-A mobile detector enters room 3 for the initial survey.
+00:00.000 --> 00:02.900
+A survey robot enters the work area.
 
-00:05.000 --> 00:09.300
-In room 2, the arm presses a pad against the contaminated wall.
+00:03.000 --> 00:05.000
+A mobile arm presses a pad to the wall.
 
-00:09.400 --> 00:14.950
-The pad sweeps across the deposit and carries off some of the activity.
+00:05.050 --> 00:08.950
+The pad collects material from the
+patches it touches.
 
-00:15.000 --> 00:18.980
-The robot carries the loaded pad into room 1.
+00:09.000 --> 00:10.950
+The first load travels to room 1.
 
-00:19.000 --> 00:22.970
-It lowers the pad to the collection case for handoff.
+00:11.000 --> 00:13.950
+The powered lid slides open.
+The arm lowers the cartridge.
 
-00:23.000 --> 00:27.950
-The gripper picks up a shield in room 4.
+00:14.000 --> 00:15.400
+The fingers open above the first bay.
 
-00:28.000 --> 00:33.950
+00:15.500 --> 00:16.490
+The cartridge falls onto the floor.
+
+00:16.500 --> 00:18.990
+The arm clears the case.
+The cover slides shut.
+
+00:19.000 --> 00:21.950
+The gripper lifts a screen in room 4.
+
+00:22.000 --> 00:25.950
 The robot turns with the screen raised.
 
-00:34.000 --> 00:39.950
-It returns through the connecting rooms.
+00:26.000 --> 00:28.950
+It carries the screen into room 1.
 
-00:40.000 --> 00:44.950
-The arm positions and releases the screen near the case.
+00:29.000 --> 00:32.950
+The robot places the screen
+between the case and the monitor.
 
-00:45.000 --> 00:50.950
-A second wipe removes more of the remaining activity.
+00:33.000 --> 00:34.960
+The gripper closes on a clean cartridge.
 
-00:51.000 --> 00:54.950
-The robot delivers the second load before the final survey.
+00:35.000 --> 00:36.990
+The arm lifts it from the cradle.
+
+00:37.000 --> 00:39.980
+The new pad collects more material.
+
+00:40.000 --> 00:41.980
+The lid opens for the second delivery.
+
+00:42.000 --> 00:44.470
+The second cartridge drops into
+the neighboring bay.
+
+00:44.500 --> 00:46.480
+The lid closes over both loads.
