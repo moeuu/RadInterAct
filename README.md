@@ -13,9 +13,9 @@
 [![Isaac Sim 6.0.1](https://img.shields.io/badge/Isaac%20Sim-6.0.1-537d00)](docs/isaac-workflow.md)
 [![License BSD 3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-176657)](LICENSE)
 
-<a href="https://moeuu.github.io/RadInterAct/#demo"><img src="docs/media/preview.gif" alt="The robot wipes an irregular deposit, transfers the recovered material, and carries a shield." width="760"></a>
+<a href="https://moeuu.github.io/RadInterAct/#inspection"><img src="docs/media/inspection.jpg" alt="A six-wheel survey rover on steel floor plates in a simulated decommissioning corridor" width="760"></a>
 
-[**Play the 55-second video with survey data**](https://moeuu.github.io/RadInterAct/#demo) · [MP4](https://github.com/moeuu/RadInterAct/releases/download/v1.0/four-rooms.mp4) · [Full simulator view](docs/media/console.jpg)
+[**Watch the inspection and follow the detector**](https://moeuu.github.io/RadInterAct/#inspection) · [Cycles replay](https://moeuu.github.io/RadInterAct/media/inspection.mp4) · [Isaac Sim RTX](https://moeuu.github.io/RadInterAct/media/viewport.mp4)
 
 </div>
 
@@ -67,7 +67,24 @@ transport backend in [`native`](native), and the Isaac Sim extensions in
 `radcounter` for compatibility. Estimators and planners receive public
 observations and belief states. The simulator owns the source truth.
 
+## Inspection gallery
+
+[![Rendering and mesh comparison](docs/media/mesh.jpg)](https://moeuu.github.io/RadInterAct/guide.html#gallery)
+
+The rover drives 8.99 m, pauses beside a fallen drum and continues down the
+corridor. Switch between the Isaac Sim viewport and the path-traced replay
+at the same time in the [24-second recording](https://moeuu.github.io/RadInterAct/#inspection).
+The chart follows a virtual gamma detector on the rover. The original scene
+takes visual cues from [TEPCO’s photographs](https://photo.tepco.co.jp/date/2014/201406-j/140620-01j.html).
+Its layout and readings are synthetic.
+
+[Build the scene on main](examples/inspection_gallery) · [Inspect the mesh](https://moeuu.github.io/RadInterAct/guide.html#gallery) · [Detector trace](docs/media/inspection.csv)
+
 ## Four-room example
+
+<a href="https://moeuu.github.io/RadInterAct/#demo"><img src="docs/media/preview.gif" alt="The robot wipes an irregular deposit, transfers the recovered material, and carries a shield." width="760"></a>
+
+[**Play the 55-second video with survey data**](https://moeuu.github.io/RadInterAct/#demo) · [MP4](https://github.com/moeuu/RadInterAct/releases/download/v1.0/four-rooms.mp4) · [Full simulator view](docs/media/console.jpg)
 
 | Survey | Wipe | Handoff | Shield |
 | :---: | :---: | :---: | :---: |

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- [Inspection gallery](../examples/inspection_gallery) with a six-wheel PhysX rover, an exportable service corridor, a moving detector, synchronized Isaac Sim and path-traced video, and an interactive [mesh comparison](https://moeuu.github.io/RadInterAct/guide.html#gallery).
+
 ## [1.0.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-27
 
 First tagged release. The Python package, both Isaac extensions and the ROS 2 packages share version 1.0.0.

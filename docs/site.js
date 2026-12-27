@@ -41,7 +41,7 @@ async function loadExperiment() {
   ];
   const buttons = [...experiment.querySelectorAll(".steps button")];
   const frame = document.querySelector("#frame");
-  const video = document.querySelector("video");
+  const video = document.querySelector("#demo video");
   const counts = new Intl.NumberFormat("en-US");
   let current;
   function select(index) {
@@ -76,4 +76,96 @@ async function loadExperiment() {
   select(2);
   document.querySelector("#fallback").hidden = true;
   experiment.hidden = false;
+}
+
+const inspection = document.querySelector("#inspection");
+if (inspection) {
+  const views = [...inspection.querySelectorAll("video")];
+  const angles = inspection.querySelector(".angles");
+  const controls = [...angles.querySelectorAll("button")];
+  const download = inspection.querySelector("a[download]");
+  let current = views[0];
+  controls.forEach((button, index) => button.addEventListener("click", () => {
+    if (current === views[index]) return;
+    const time = current.currentTime;
+    const playing = !current.paused;
+    const previous = current;
+    previous.pause();
+    previous.hidden = true;
+    current = views[index];
+    current.hidden = false;
+    current.playbackRate = previous.playbackRate;
+    if (current.textTracks.length && previous.textTracks.length) {
+      current.textTracks[0].mode = previous.textTracks[0].mode;
+    }
+    if (current.readyState === 0) {
+      current.preload = "metadata";
+      current.load();
+    }
+    current.currentTime = time;
+    controls.forEach((control, i) => control.setAttribute("aria-pressed", index === i));
+    download.href = current.querySelector("source").src;
+    if (playing) current.play().catch(() => {});
+  }));
+  angles.hidden = false;
+
+  const trace = inspection.querySelector(".trace");
+  const timeline = trace.querySelector(".timeline");
+  const interval = trace.querySelector(".interval");
+  const rate = trace.querySelector("strong");
+  async function loadTrace() {
+    const response = await fetch("media/inspection.csv");
+    if (!response.ok) return;
+    const lines = (await response.text()).trim().split(/\r?\n/);
+    const rows = lines.slice(1).map(line => line.split(",").map(Number));
+    if (rows.length !== 24 || rows.some((r, i) =>
+      r.length !== 4 || !r.every(Number.isFinite) || r[0] !== i || r[1] !== i + 1 || r[3] < 0)) return;
+    const peak = Math.max(...rows.map(r => r[3]));
+    if (!peak) return;
+    const format = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const bars = rows.map(([start, end, distance, value]) => {
+      const bar = document.createElement("button");
+      bar.type = "button";
+      bar.title = start + "–" + end + " s  ·  " + format.format(value) + " counts/s  ·  " +
+        distance.toFixed(2) + " m traveled by " + end + " s";
+      bar.setAttribute("aria-label", bar.title);
+      bar.style.setProperty("--height", (100 * value / peak) + "%");
+      bar.addEventListener("click", () => {
+        current.currentTime = start;
+        update();
+      });
+      timeline.append(bar);
+      return bar;
+    });
+    function update() {
+      const index = Math.min(rows.length - 1, Math.floor(current.currentTime));
+      const [start, end, , value] = rows[index];
+      bars.forEach((bar, i) => bar.setAttribute("aria-current", i === index));
+      interval.textContent = start + "–" + end + " s";
+      rate.textContent = format.format(value) + " counts/s";
+    }
+    views.forEach(view => {
+      view.addEventListener("play", update);
+      view.addEventListener("timeupdate", update);
+      view.addEventListener("seeking", update);
+    });
+    interval.textContent = "Peak rate";
+    rate.textContent = format.format(peak) + " counts/s";
+    trace.hidden = false;
+  }
+  loadTrace().catch(() => { trace.hidden = true; });
+}
+
+const mesh = document.querySelector(".cutaway input");
+if (mesh) {
+  const reveal = () => mesh.parentNode.style.setProperty("--split", mesh.value + "%");
+  mesh.addEventListener("input", reveal);
+  reveal();
+}
+for (const video of document.querySelectorAll("video")) {
+  video.addEventListener("play", () => {
+    for (const other of document.querySelectorAll("video")) {
+      if (video !== other) other.pause();
+    }
+  });
 }

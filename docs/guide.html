@@ -21,7 +21,7 @@
   <a class="brand" href="./"><img src="media/mark.svg" alt="" width="34" height="34">RadInterAct</a>
   <a class="version" href="https://github.com/moeuu/RadInterAct/releases/tag/v1.0">v1.0</a>
   <nav aria-label="Main">
-    <a href="./#demo">Demo</a>
+    <a href="./#inspection">Demos</a>
     <a href="guide.html" aria-current="page">Documentation</a>
     <a href="./#contribute">Contribute</a>
     <a class="git" href="https://github.com/moeuu/RadInterAct"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.8-.25.8-.56v-2.18c-3.23.69-3.91-1.36-3.91-1.36-.53-1.35-1.29-1.7-1.29-1.7-1.05-.73.08-.71.08-.71 1.16.08 1.77 1.2 1.77 1.2 1.04 1.78 2.72 1.26 3.39.96.1-.75.4-1.26.73-1.55-2.58-.3-5.29-1.3-5.29-5.74 0-1.27.45-2.3 1.2-3.11-.12-.3-.52-1.47.11-3.06 0 0 .97-.31 3.19 1.19a11.1 11.1 0 0 1 5.8 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.59.24 2.76.12 3.06a4.5 4.5 0 0 1 1.19 3.11c0 4.46-2.71 5.44-5.3 5.73.42.36.79 1.07.79 2.16v3.2c0 .31.2.67.8.55A11.6 11.6 0 0 0 12 .7Z"/></svg> GitHub <span aria-hidden="true">↗</span></a>
@@ -36,6 +36,7 @@
     <a href="#isaac">Isaac Sim GUI</a>
     <a href="#transport">Photon transport</a>
     <a href="#robots">Robots and ROS 2</a>
+    <a href="#gallery">Inspection gallery</a>
     <a href="#experiment">Four-room example</a>
     <a href="#help">Troubleshooting</a>
     <a href="https://github.com/moeuu/RadInterAct/tree/main/docs">All guides ↗</a>
@@ -109,6 +110,19 @@ colcon build --symlink-install
 source install/setup.bash
 ros2 interface show radcounter_msgs/action/ExecuteRobotTask</code></pre></div>
     <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/generic-robots.md">Robot import</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-control.md">Robot input</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros2.md">ROS 2 interfaces</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/ros-motion-gateway.md">Motion gateway</a></p>
+    <h2 id="gallery">Inspection gallery</h2>
+    <p>Follow a six-wheel inspection rover along an 8.99 m route. The <a href="./#inspection">two videos</a> share a 24-second clock. Switch between the Isaac Sim RTX viewport and a five-camera Blender Cycles replay. The replay uses the chassis and wheel poses recorded in PhysX.</p>
+    <div class="cutaway">
+      <img src="media/inspection.jpg" width="1440" height="810" alt="The rover on the steel floor with service pipes and electrical cabinets behind it" loading="lazy">
+      <img src="media/mesh.jpg" width="1440" height="810" alt="Triangle edges of the corridor in blue, the rover in orange and the wheels in yellow" loading="lazy">
+      <input type="range" min="0" max="100" value="42" aria-label="Percentage of wireframe visible">
+    </div>
+    <p>Drag the divider to inspect the same frame at 3.375 s. The wireframe shows rendering geometry. The collision and photon models use simpler shapes.</p>
+    <h3>What the detector sees</h3>
+    <p>A simulated 5 MBq cesium-137 point source sits in the drum lying on its side. The rover pauses just short of the drum. The highest one-second expected rate occurs after it starts moving again, when its detector passes closest to the source. Select a bar below the video to jump to that interval.</p>
+    <p>RadInterAct calculates the expected rate along the recorded path with multiple scattering, a synthetic detector response and a 2 counts/s background. The transport model includes the concrete shell, columns and steel drum. The other fixtures and the rover body are visual details for this example.</p>
+    <p class="note">The corridor is fictional. <a href="https://photo.tepco.co.jp/date/2014/201406-j/140620-01j.html">TEPCO’s Unit 3 photographs</a> informed the ducts, weathered drums and debris. All geometry and source locations were created for the simulation. The readings do not represent site measurements.</p>
+    <p><a href="https://github.com/moeuu/RadInterAct/tree/main/examples/inspection_gallery">Build the scene and reproduce the drive</a> · <a href="media/inspection.csv" download>Detector trace (CSV)</a> · <a href="media/viewport.mp4">Isaac Sim MP4</a> · <a href="media/inspection.mp4">Cycles MP4</a></p>
     <h2 id="experiment">Four-room example</h2>
     <p>The <a href="./#surveys">interactive readings</a> come from one recorded Isaac Sim run. Configuration F, seed 6701, uses the baseline contact and release targets. The screen travels from room 4 to room 1. The video contains accelerated excerpts from that run, with the camera viewport isolated from the interface.</p>
     <p>The <a href="media/surveys.csv" download>CSV</a> contains five 20-second surveys. Columns R, W and P refer to the work surface, collection case and a remote monitor. Rates are window averages in counts/s. The sampled counts are separate observations. Wall, pad and case activity are in MBq.</p>

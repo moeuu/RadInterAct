@@ -59,3 +59,12 @@ attribution and indicating modifications.
 
 Users are responsible for reviewing and accepting the terms of external
 software before installing or running it.
+
+## Inspection gallery
+
+The [inspection gallery](examples/inspection_gallery) and its recordings use
+[CC0 texture maps from Poly Haven](https://polyhaven.com/license). The example
+lists the individual textures and downloads them on demand. Its signs use
+Noto Sans CJK when installed. The repository does not distribute the font.
+TEPCO photographs served as visual references. No TEPCO image, plant survey,
+or third-party plant CAD model is embedded in this example.
