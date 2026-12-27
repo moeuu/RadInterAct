@@ -57,7 +57,7 @@ def reference_rates(g, analog=False):
     # The repeated pad coordinates were scored separately. All other
     # components are static across a window. Average reference kernels
     # before dead time, then integrate over the 20 s window.
-    pad_index = next(j for j, path in enumerate(g["paths"]) if path.endswith("/RetainedActivity"))
+    pad_index = [j for j, path in enumerate(g["paths"]) if path.endswith("/RetainedActivity")]
     group = g["scores"].copy()
     group[:, :, pad_index] = 0
     paths = group.sum(axis=2)[:, :, None, :, :] + g["pad"]
@@ -65,6 +65,17 @@ def reference_rates(g, analog=False):
     if len(sources) != BATCHES or sources.shape[1:] != (len(g["labels"]), 21, group.shape[3]):
         raise ValueError("reference dimension mismatch")
     return average(rate(sources.mean(axis=0))), average(rate(sources))
+
+
+def pooled_change(components, first, second, amounts):
+    """Change in gross rate if the second load were put at the first emission point."""
+    a, b = amounts
+    if not (np.isfinite([a, b]).all() and a > 0 and b >= 0):
+        raise ValueError("invalid cartridge activities")
+    total = components.sum(axis=-2)
+    return rate(total - components[..., second, :] + components[..., first, :] * (b / a)) - rate(
+        total
+    )
 
 
 def compare_pair(a, b, windows):
@@ -126,7 +137,7 @@ def metrics(d, info):
                 result["stop_heading_error_rad"] = abs(
                     last[5][2] - np.deg2rad(info["layout"]["yaw"])
                 )
-            if info["outcome"] == "carry" and np.allclose(last[2:4], [wx - 0.91, wy]):
+            if info["outcome"] == "carry" and np.allclose(last[2:4], [wx - 0.74, wy]):
                 result["stop_heading_error_rad"] = abs(last[5][2])
     for j, rep in enumerate(q, 1):
         result.update(
@@ -148,7 +159,9 @@ def analyze_set(folder, code, seed):
         reference, batches = reference_rates(g)
         analog, _ = reference_rates(g, True)
         wall = g["paths"].tolist().index("/World/DeconWorkSurface")
-        receiver = g["paths"].tolist().index("/World/DecontaminationWaste")
+        receiver = [j for j, key in enumerate(g["paths"]) if key.endswith("/StoredActivity")]
+        if len(receiver) != 2:
+            raise ValueError("missing storage sources")
         total_only = rate(
             (
                 g["scores"][..., :3].sum((2, 4))
@@ -162,10 +175,11 @@ def analyze_set(folder, code, seed):
         # Compare contributions at a common instant, before electronic losses.
         # The stored pad score averages over time. Use its midpoint like the
         # other emitters for this breakdown, never for the primary window rate.
-        pad = next(j for j, key in enumerate(paths) if key.endswith("/RetainedActivity"))
-        other = [j for j in range(len(paths)) if j not in (wall, pad, receiver)]
-        group_rates = g["scores"][..., :3].sum(-1).mean(0)
-        group_rates[:, pad] = g["pad"][:, :, 10, :, :3].sum(-1).mean(0)
+        pad = [j for j, key in enumerate(paths) if key.endswith("/RetainedActivity")]
+        other = [j for j in range(len(paths)) if j not in (wall, *pad, *receiver)]
+        gscore = g["scores"][..., :3].sum(-1)
+        group_rates = gscore.mean(0)
+        pad_rates = g["pad"][:, :, 10, :, :3].sum(-1).mean(0)
         refseeds = g["seeds"]
         history = int(g["histories"].sum() * BATCHES)
     d0 = None
@@ -210,6 +224,16 @@ def analyze_set(folder, code, seed):
             idx = np.r_[0, d["sizes"][j].cumsum()]
             cargo = np.array([rows[:, 3].sum() for rows in np.split(d["sources"][j], idx[1:-1])])
             native = d["components"][j, 0, :-1]
+            pool = gpool = hw = [None] * n
+            if label == "final":
+                first, second = [
+                    paths.index(f"/World/Cartridge{key}/StoredActivity") for key in "AB"
+                ]
+                mass = cargo[[first, second]]
+                pool = pooled_change(native, first, second, mass)
+                scored = gscore[:, g]
+                gpool = pooled_change(scored.mean(0), first, second, mass)
+                hw = halfwidth(pooled_change(scored, first, second, mass))
             for p, probe in enumerate(m["monitors"]):
                 visits.append(
                     dict(
@@ -217,15 +241,18 @@ def analyze_set(folder, code, seed):
                         stage=label,
                         probe=probe,
                         wall_mbq=cargo[wall] / 1e6,
-                        pad_mbq=cargo[pad] / 1e6,
-                        case_mbq=cargo[receiver] / 1e6,
+                        pad_mbq=cargo[pad].sum() / 1e6,
+                        case_mbq=cargo[receiver].sum() / 1e6,
+                        pooled_minus_separate_cps=pool[p],
+                        g4_pooled_minus_separate_cps=gpool[p],
+                        g4_pooled_halfwidth=hw[p],
                         mid_wall_cps=native[wall, p],
-                        mid_pad_cps=native[pad, p],
-                        mid_case_cps=native[receiver, p],
+                        mid_pad_cps=native[pad, p].sum(),
+                        mid_case_cps=native[receiver, p].sum(),
                         mid_other_cps=native[other, p].sum(),
                         g4_mid_wall_cps=group_rates[g, wall, p],
-                        g4_mid_pad_cps=group_rates[g, pad, p],
-                        g4_mid_case_cps=group_rates[g, receiver, p],
+                        g4_mid_pad_cps=pad_rates[g, p],
+                        g4_mid_case_cps=group_rates[g, receiver, p].sum(),
                         g4_mid_other_cps=group_rates[g, other, p].sum(),
                         counts=m["windows"][j]["counts"][p + 1],
                         live=live[j, p],
@@ -282,8 +309,8 @@ def analyze_set(folder, code, seed):
                 receiver_change = (
                     rate(
                         source[a]
-                        + d["components"][b, :, receiver]
-                        - d["components"][a, :, receiver]
+                        + d["components"][b][:, receiver].sum(axis=1)
+                        - d["components"][a][:, receiver].sum(axis=1)
                     )
                     - streams[a]
                 )

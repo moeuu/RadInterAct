@@ -21,13 +21,13 @@ from radcounter.core.radiation.multiple_scatter import MultipleScatterModel
 def replay_states(record, states):
     """Reconstruct static transport from recorded, not commanded, states."""
     from pxr import Gf, Usd, UsdGeom
-    from radcounter.isaac.robot.payloads import screen_parts, steel_case
+    from radcounter.isaac.robot.payloads import screen_parts
     from radcounter.isaac.robot.real_robots import RealRobotAssetConfig, _author_box_parts
     from radcounter.isaac.runtime.simulation import NativeStageTransport, RuntimeConfiguration
 
     info = json.loads(record["info"].item())
     code = info["layout"]["code"]
-    fixture = layout(code)
+    fixture = layout(code, info["layout"]["pilot"])
     np.testing.assert_array_equal(record["probes"], fixture.xyz)
     cfg = RuntimeConfiguration.from_json(ROOT / "configs/scenarios/vertical_slice.runtime.json")
     with TemporaryDirectory() as tmp:
@@ -40,11 +40,32 @@ def replay_states(record, states):
         parts = screen_parts(RealRobotAssetConfig().shield_grasp_offset_m)
         _author_box_parts(stage, "/World/LeadShield", parts)
         case = "/World/DisposalStorage/WipeReceiver"
-        UsdGeom.Xform.Define(stage, case).AddTranslateOp().Set(Gf.Vec3d(*fixture.receiver))
-        _author_box_parts(stage, case, steel_case())
+        if info.get("exchange") != "two-bay":
+            raise ValueError("expected two physical cartridges")
+        from radcounter.isaac.robot.pad_exchange import COVER, ExchangeStation
+
+        station = ExchangeStation(fixture.receiver)
+        UsdGeom.Xform.Define(stage, case)
+        _author_box_parts(stage, case, [p for p, _ in station.fixed_parts()])
+        slide = UsdGeom.Xform.Define(stage, case + "/Slide").AddTranslateOp()
+        _author_box_parts(stage, case + "/Slide", [COVER])
         for k, omitted in states:
             if omitted and not stage.RemovePrim("/World/LeadShield/Handle"):
                 raise ValueError("the handle is missing from the fixture")
+            # PhysX also rounds the transverse coordinates of the slide.
+            # Recover its measured centre from the material export.
+            rows = (row.split() for row in record["geometry"][k].splitlines())
+            (cover,) = [
+                np.asarray(row[1:], dtype=float)
+                for row in rows
+                if row[0] == "oriented_steel"
+                and np.allclose(np.asarray(row[4:7], float) * 2, COVER.size, atol=1e-7, rtol=0)
+            ]
+            np.testing.assert_allclose(
+                cover[:3], station.closed + [record["lid_travel"][k], 0, 0], rtol=0, atol=1e-6
+            )
+            np.testing.assert_allclose(cover[6:15].reshape(3, 3), np.eye(3), atol=1e-7)
+            slide.Set(Gf.Vec3d(*cover[:3]))
             pose = record["plate"][k]
             position.Set(Gf.Vec3d(*pose[:3]))
             rotation.Set(Gf.Quatd(float(pose[3]), Gf.Vec3d(*pose[4:])))

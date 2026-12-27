@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from multisite_analysis import halfwidth, reference_rates
+from multisite_analysis import balanced, halfwidth, reference_rates
 from multisite_layout import MONITORS, SEEDS
 
 
@@ -38,6 +38,22 @@ def report(folder):
     changes = pd.read_csv(folder / "changes.csv").set_index(
         ["site", "seed", "branch", "comparison", "probe"], verify_integrity=True
     )
+    rates = pd.read_csv(folder / "rates.csv")
+    print("\nOne emission point minus two at W after the final delivery (cps)")
+    pooled = ["pooled_minus_separate_cps", "g4_pooled_minus_separate_cps"]
+    for site in SEEDS:
+        final = rates.query("stage == 'final' and probe == 'W' and site == @site")
+        if len(final) != net.loc[site, "n_exec"] or not np.isfinite(final[pooled]).all().all():
+            raise ValueError("missing paired cartridge responses")
+        print(site, len(final), balanced(final, pooled).round(5).to_dict())
+    print("\nContribution of R, its two neighbors and W to net-change magnitude (%)")
+    common = changes.reset_index()
+    common = common[(common.comparison == "net") & common.probe.isin(MONITORS)].copy()
+    common["magnitude"] = common.geant4.abs()
+    common["local"] = common.magnitude.where(common.probe.isin(["R", "R-", "R+", "W"]), 0)
+    for site, data in common.groupby("site"):
+        total = balanced(data, ["magnitude", "local"])
+        print(site, round(100 * total.local / total.magnitude, 3))
     pairs = [(site, seed) for site in ("A", "F") for seed in SEEDS[site]]
     print("\nFirst transfer (MBq) and changes (cps) in the four-room building")
     for branch in ("nominal", "contact"):

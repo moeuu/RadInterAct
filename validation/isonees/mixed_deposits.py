@@ -197,6 +197,7 @@ def experiment(args, stage, world, step, rover, cfg):
                 treatment_axis_local=(0.0, 0.0, 1.0),
                 max_contact_distance_m=0.045,
                 max_surface_speed_m_s=0.35,
+                transfer_mode="transfer_to_waste",
                 waste_source_path=WASTE[i],
                 random_seed=args.seed + i,
             ),

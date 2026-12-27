@@ -341,6 +341,12 @@ class IsaacWorkflowServices:
         if self.controller is None:
             return _ExecutionReport(False, "countermeasure controller is not configured", {})
         parameters = action.parameters
+        station = getattr(self.controller,"exchange",None)
+        if station is not None and station.latched:
+            try:
+                station.deliver(from_wall=False)
+            except (RuntimeError,ValueError) as error:
+                return _ExecutionReport(False, str(error), {"deposits":station.events})
         pickup_route = parameters.get("pickup_base_route_m")
         placement_route = parameters.get("placement_base_route_m")
         if any(route is not None and len(route) == 0 for route in (pickup_route, placement_route)):
@@ -391,14 +397,17 @@ class IsaacWorkflowServices:
                 str(parameters["disposal_zone_path"]),
             )
             if disposal.success:
+                audit, violations = self._collateral_motion_audit(collateral_before)
                 return _ExecutionReport(
-                    True,
-                    disposal.message,
+                    bool(report.success) and not violations,
+                    report.message if not report.success else
+                    "collateral motion during disposal" if violations else disposal.message,
                     {
                         "object_path": object_path,
                         "steps": report.steps + disposal.steps,
                         "motion_audit": _motion_audit(report),
                         "disposal_audit": _motion_audit(disposal),
+                        "collateral_motion_audit": audit,
                     },
                 )
             if report.success:
@@ -409,6 +418,7 @@ class IsaacWorkflowServices:
                         "steps": report.steps + disposal.steps,
                         "motion_audit": _motion_audit(report),
                         "disposal_audit": _motion_audit(disposal),
+                        "collateral_motion_audit": audit,
                     },
                 )
         if not report.success:
@@ -522,6 +532,12 @@ class IsaacWorkflowServices:
                 requested_wastewater,
                 self.resources.remaining_wastewater_capacity_l,
             )
+        station = getattr(decontaminator, "exchange", None) if method == "dry_contact" else None
+        if station is not None:
+            try:
+                station.ensure_loaded()
+            except (RuntimeError,ValueError) as error:
+                return _ExecutionReport(False, str(error), {"deposits":station.events})
         # A further pass from a stationary, cleared service pose does not
         # require a travel fold against the wall. Never reuse after a move,
         # an interrupted withdrawal, a new approach route or a changed goal.
@@ -597,12 +613,25 @@ class IsaacWorkflowServices:
                 **({"reverse_raster": True} if reverse else {}),
             )
             decontaminator.flush()
+            transfer_error = None
+            if report.success and station is not None:
+                try:
+                    station.deliver(from_wall=True)
+                except (ValueError,RuntimeError) as error:
+                    transfer_error = str(error)
+                    print("Storage failed:", transfer_error, flush=True)
+                self.simulation.synchronize()
             self.simulation.refresh_scene_state()
             collateral_audit, collateral_violations = self._collateral_motion_audit(
                 collateral_before
             )
             success = bool(report.success) and not collateral_violations
-            if success and dock is not None and getattr(report, "retreat_succeeded", False):
+            if (
+                success
+                and station is None
+                and dock is not None
+                and getattr(report, "retreat_succeeded", False)
+            ):
                 self._parked_wipe = (dock, np.array(self.controller.base_pose()), reverse)
             treatment_details: dict[str, object] = {
                 "surface_path": surface_path,
@@ -623,6 +652,11 @@ class IsaacWorkflowServices:
                 "motion_audit": _motion_audit(report),
                 "collateral_motion_audit": collateral_audit,
             }
+            if station is not None:
+                treatment_details["deposits"] = list(station.events)
+                if transfer_error is not None:
+                    treatment_details["storage_failure"] = transfer_error
+                    return _ExecutionReport(False, transfer_error, treatment_details)
             if method == "water_jet":
                 state = decontaminator.state
                 treatment_details.update(

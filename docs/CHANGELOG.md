@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## [1.1.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.1.0) · 2026-12-28
 
-- [Mechanical pad exchange](../examples/pad_exchange) with driven slides, contact-confirmed storage and pickup of a second cartridge. Four-room and inspection recordings are in 1080p. The archived study now names its ideal handoff explicitly.
+- [Mechanical pad exchange](../examples/pad_exchange) with driven slides, contact-confirmed storage and pickup of a second cartridge. Four-room and inspection recordings are in 1080p.
 
+- Screen handling requires bilateral finger contact, checks the carrying joint and verifies support and stability after release.
+- [Three-facility study](../validation/isonees/REPRODUCE.md) with a common station, two independently tracked sources, and Geant4 comparisons at the recorded poses.
 - [Inspection gallery](../examples/inspection_gallery) with a six-wheel PhysX rover, an exportable service corridor, a moving detector, synchronized Isaac Sim and path-traced video, and an interactive [mesh comparison](https://moeuu.github.io/RadInterAct/guide.html#gallery).
 
 ## [1.0.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-27

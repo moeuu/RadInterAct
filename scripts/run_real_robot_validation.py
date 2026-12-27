@@ -218,6 +218,9 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
         ROOT / "configs/decontamination/concrete_surface.synthetic.yaml",
         config=config,
     )
+    from radcounter.isaac.robot.pad_exchange import ExchangeStation
+    station = ExchangeStation((2.35,.94,.1))
+    station.author(stage, config)
     _configure_camera(stage)
     for _ in range(60):
         app.update()
@@ -325,7 +328,7 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
         )
     decontaminator = ContactDrivenDecontaminator(
         stage,
-        config.decon_tool_path,
+        station.pads[0],
         config.decon_surface_path,
         DecontaminationConfig(
             footprint_points_local_m=tuple(
@@ -336,9 +339,11 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
             treatment_axis_local=(0.0, 0.0, 1.0),
             max_contact_distance_m=0.045,
             max_surface_speed_m_s=0.35,
-            transfer_mode="transfer_to_waste",
+            transfer_mode="carry_to_waste",
         ),
     )
+    station.connect(decontaminator, franka)
+    station.grip()
     decon_report = franka.execute_surface_decontamination(decontaminator, 1.5)
     captures["decontamination"] = _capture(
         app, args.artifact.parent / "frames", "02_decontamination", args.capture
@@ -346,13 +351,8 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
     if not decon_report.success:
         raise AssertionError(f"physical decontamination failed: {decon_report}")
 
-    return_route = (
-        (10.30, decon_base_y, 0.0),
-        (10.30, -1.50, 0.0),
-        (8.90, -1.50, 0.0),
-        (5.20, -1.50, 0.0),
-        (0.0, -1.25, 0.0),
-    )
+    station.deliver(from_wall=True)
+    return_route = ((1.61,-1.48,0.),(0.0,-1.25,0.))
     return_report = franka.navigate_route(return_route, final_yaw_rad=0.0)
     if not return_report.success:
         raise AssertionError(
@@ -361,7 +361,7 @@ def _run(app: Any, args: argparse.Namespace, panel: _Panel) -> dict[str, Any]:
 
     panel.update(
         "Shield pick-and-place",
-        "Franka is opening, grasping, lifting, carrying, and releasing a 2.2 kg shield.",
+        "Franka is opening, grasping, lifting, carrying, and releasing a framed lead sheet.",
     )
     source_position = _world_position(stage, hidden_source_path)
     detector_position = _world_position(stage, protected_path)

@@ -88,24 +88,20 @@ Its layout and readings are synthetic.
 
 | Wipe | First delivery | Shield | Second delivery |
 | :---: | :---: | :---: | :---: |
-| ![Pad on the wall](docs/media/wipe.jpg) | ![First cartridge inside the case](docs/media/handoff.jpg) | ![The robot carries the screen](docs/media/shield.jpg) | ![Both cartridges in separate bays](docs/media/repeat.jpg) |
+| ![Pad on the wall](docs/media/wipe.jpg) | ![First cartridge inside the case](docs/media/handoff.jpg) | ![The robot sets down the screen](docs/media/shield.jpg) | ![Both cartridges in separate bays](docs/media/repeat.jpg) |
 
 The rover carries a loaded cartridge to a powered sliding lid. The cartridge
 falls under gravity. The simulator keeps the activity on it until the whole
 cartridge is inside and stable against the case floor. After placing a shield,
 the arm picks up a separate clean cartridge and returns to the wall.
 
-In this run the wall retains **0.35 MBq** of the original 20 MBq. The two
-cartridges hold **19.65 MBq** in total. The interactive measurements come
-from five recorded states of this demonstration. The [archived study](validation/isonees/REPRODUCE.md)
-uses an ideal handoff and has separate results.
+The five surveys follow one execution of the [three-facility study](validation/isonees/REPRODUCE.md). Each 20-second window records a count and an expected rate. The wall probe can still see the loaded pad just after wiping. Once the arm carries it away, the same activity contributes to the survey at the collection case.
 
-These examples use synthetic detector responses and removal coefficients.
-They are intended for simulation research and have no radiological safety calibration.
+[Four-room local pickup](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/local-pickup.mp4) · [Pipe gallery](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/pipe-gallery.mp4) · [Cylindrical vessel](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/vessel.mp4)
 
 ## Releases
 
-[**v1.0**](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) is the first tagged source release. See the [changelog](docs/CHANGELOG.md) for the included components. The [GUI setup](https://moeuu.github.io/RadInterAct/guide.html#isaac) targets Ubuntu 24.04, Isaac Sim 6.0.1 and Embree 4. ROS 2 Jazzy is optional.
+[**Latest release**](https://github.com/moeuu/RadInterAct/releases/latest) · [Changes](docs/CHANGELOG.md) · [GUI setup](https://moeuu.github.io/RadInterAct/guide.html#isaac)
 
 ## Contributors
 

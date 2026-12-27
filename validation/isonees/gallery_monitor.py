@@ -24,13 +24,13 @@ PROBE = MONITORS.index("P")
 
 def histories(path, phase, displaced=False):
     if displaced:
-        if path.endswith("/DecontaminationWaste"):
+        if path.endswith("/StoredActivity"):
             return 262_144
         return 256 if phase == "initial" and path.endswith("/DeconWorkSurface") else 128
     if path.endswith("/DeconWorkSurface"):
-        return 4096 if phase == "initial" else 512
-    if path.endswith("/DecontaminationWaste"):
-        return 6_291_456
+        return 4096 if phase == "initial" else 2048
+    if path.endswith("/StoredActivity"):
+        return 3_145_728
     if path.startswith("/World/Other"):
         return 1024
     raise ValueError(f"unexpected emitter in endpoint survey {path}")
@@ -56,8 +56,8 @@ def design(folder, displaced=False):
                 n = histories(path, phase, displaced)
                 job = jobs.setdefault((path, geometry, key, n), (xyz, group, []))
                 job[2].append((use[r], activity))
-    if len(labels) != 14 or len(set(labels)) != 14:
-        raise ValueError("expected seven completed pairs in B")
+    if not labels or len(set(labels)) != len(labels) or len(labels) % 2:
+        raise ValueError("missing or duplicated endpoint in B")
     for a, b in zip(labels[::2], labels[1::2], strict=True):
         if a.replace("/initial", "/final") != b:
             raise ValueError("unpaired stages")
@@ -100,7 +100,12 @@ def run(folder, binary, workers, shift=0):
                 scores[b, r, group] = a @ response
             if k % batches == 0:
                 print(k, "/", len(pending), flush=True)
-    if not np.all((ids >= 0) == (scores.mean(0)[..., :3].sum(-1) > 0)):
+    if (
+        not np.isfinite(scores).all()
+        or np.any(scores < 0)
+        or np.any(scores[:, ids < 0] != 0)
+        or np.any(scores[..., :3].sum((2, 3)) <= 0)
+    ):
         raise ValueError("incomplete emitter record")
     save(
         folder / f"gallery_{filename}.npz",
@@ -114,7 +119,7 @@ def run(folder, binary, workers, shift=0):
     )
 
 
-def native(folder):
+def native(folder, selected=None):
     """Evaluate the same P, plus a one-radius displacement along either y direction.
 
     The two displaced virtual probes are a separate sensitivity calculation,
@@ -130,16 +135,22 @@ def native(folder):
     dy = np.array([-0.038, 0.0, 0.038])
     probes[:, 1] += dy
     rows, labels = [], []
-    # matched draws for endpoints, placements and probe positions
+    # Matched streams at all probe positions, one range per declared emitter.
+    with np.load(folder / "missions" / f"B_{SEEDS['B'][0]}_nominal.npz") as first:
+        paths = json.loads(first["info"].item())["paths"]
+    if len(paths) > 10:
+        raise ValueError("source streams overlap the next replicate")
     seeds = (
         590_000_001
         + np.arange(3)[:, None, None] * 20_000_000
         + np.arange(BATCHES)[None, :, None] * 1_000_000
-        + np.arange(5)[None, None, :] * 100_000
+        + np.arange(len(paths))[None, None, :] * 100_000
     )
     if len(np.unique(seeds)) != seeds.size:
         raise ValueError("repeated stream")
     for i, seed in enumerate(SEEDS["B"]):
+        if selected is not None and seed != selected:
+            continue
         initial = None
         for branch in BRANCHES:
             file = folder / "missions" / f"B_{seed}_{branch}.npz"
@@ -148,6 +159,8 @@ def native(folder):
             m = json.loads(d["info"].item())
             if (m["layout"]["code"], m["seed"], m["branch"]) != ("B", seed, branch):
                 raise ValueError("mismatched pipe-gallery trial")
+            if m["paths"] != paths:
+                raise ValueError("source order changed")
             if m["outcome"] != "complete":
                 continue
             if tuple(w["stage"] for w in m["windows"]) != PHASES:
@@ -173,15 +186,32 @@ def native(folder):
                 rows.append(values)
                 labels.append(f"{seed}/{branch}/{PHASES[k]}")
                 print("native", labels[-1], flush=True)
-    if len(labels) != 14:
+    if not labels or len(labels) % 2:
         raise ValueError("missing completed pairs")
     save(
-        folder / "gallery_native.npz",
+        folder / ("gallery_native.npz" if selected is None else f"gallery_native_{selected}.npz"),
         labels=labels,
         probes=probes,
         seeds=seeds,
         scores=np.stack(rows, axis=1),
         histories=HISTORIES * 8,
+    )
+
+
+def merge_native(folder):
+    """Assemble per-condition replays in the same order as a single-host run."""
+    labels, scores, setup = [], [], {}
+    for seed in SEEDS["B"]:
+        with np.load(folder / f"gallery_native_{seed}.npz") as run:
+            for key in ("probes", "seeds", "histories"):
+                np.testing.assert_array_equal(setup.setdefault(key, run[key]), run[key])
+            names = run["labels"].tolist()
+            if not all(n.startswith(f"{seed}/") for n in names):
+                raise ValueError("unexpected execution in gallery replay")
+            labels.extend(names)
+            scores.append(run["scores"])
+    save(
+        folder / "gallery_native.npz", labels=labels, scores=np.concatenate(scores, axis=1), **setup
     )
 
 
@@ -195,7 +225,7 @@ def net_intervals(folder):
     for site in ("A", "F", "B", "C"):
         x = changes[changes.site == site]
         group = []
-        for seed in SEEDS[site]:
+        for seed in x.seed.unique():
             with np.load(folder / "reference" / f"{site}_{seed}.npz") as g:
                 np.testing.assert_array_equal(g["probes"], layout(site).xyz)
                 labels = g["labels"].tolist()
@@ -237,7 +267,7 @@ def summary(folder):
         raw = g["scores"][..., :3].sum((2, 3))
         high = native["scores"].sum(2)
         pairs = g["labels"].tolist()[::2]
-    if raw.shape != (BATCHES, 14) or high.shape != (BATCHES, 14, 3):
+    if raw.shape != (BATCHES, len(labels)) or high.shape != (BATCHES, len(labels), 3):
         raise ValueError("incomplete gallery batches")
     names = [(int(s), b) for s, b, _ in (v.split("/") for v in pairs)]
     order = pd.MultiIndex.from_tuples(names, names=["seed", "branch"])
@@ -271,14 +301,18 @@ def summary(folder):
     primary = np.array(primary)
     if primary.shape != (len(tab), 8):
         raise ValueError("incomplete primary streams")
-    np.testing.assert_allclose(primary[:, 0], tab.live, atol=1e-7)
+    # The live estimate integrates 21 samples. The transport streams use the midpoint.
+    tab["live_minus_midpoint"] = tab.live - primary[:, 0]
     tab["primary_positive"] = (primary > 0).sum(axis=1)
     tab["primary_negative"] = (primary < 0).sum(axis=1)
     tab["primary_mean"] = primary.mean(axis=1)
     tab["primary_hw"] = t.ppf(0.975, 7) * primary.std(axis=1, ddof=1) / np.sqrt(8)
     # One equal weight per initial condition; keep shared transport results
     # in the same batch before estimating the variance of that mean.
-    weight = 1 / (len(SEEDS["B"]) * tab.groupby(level="seed").live.transform("size").to_numpy())
+    weight = 1 / (
+        tab.index.get_level_values("seed").nunique()
+        * tab.groupby(level="seed").live.transform("size").to_numpy()
+    )
     np.testing.assert_allclose(weight.sum(), 1)
 
     def summarize(raw, tag):
@@ -305,7 +339,10 @@ def summary(folder):
     for j, name in enumerate(("ri_south", "ri_center", "ri_north")):
         summarize(high[:, :, j], name)
     for j, label in ((0, "south"), (2, "north")):
-        with np.load(folder / f"gallery_{label}.npz") as alt:
+        path = folder / f"gallery_{label}.npz"
+        if not path.is_file():
+            continue
+        with np.load(path) as alt:
             np.testing.assert_array_equal(alt["labels"], labels)
             np.testing.assert_array_equal(alt["probe"], locations[j])
             summarize(alt["scores"][..., :3].sum((2, 3)), "g4_" + label)
@@ -330,15 +367,26 @@ if __name__ == "__main__":
         help="One-probe binary for two adjacent positions, evaluated separately",
     )
     mode.add_argument("--native", action="store_true")
+    mode.add_argument("--merge-native", action="store_true")
     arg.add_argument("--jobs", type=int, default=10)
     mode.add_argument("--summary", action="store_true")
+    arg.add_argument(
+        "--seed",
+        type=int,
+        choices=SEEDS["B"],
+        help="Replay a single condition on its original host",
+    )
     args = arg.parse_args()
-    if args.summary:
+    if args.seed is not None and not args.native:
+        arg.error("--seed requires --native")
+    if args.merge_native:
+        merge_native(args.folder)
+    elif args.summary:
         summary(args.folder)
     elif args.displaced:
         for shift in (-1, 1):
             run(args.folder, args.displaced.resolve(), args.jobs, shift)
     elif args.native:
-        native(args.folder)
+        native(args.folder, args.seed)
     else:
         run(args.folder, args.flight1.resolve(), args.jobs)

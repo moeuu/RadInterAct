@@ -13,7 +13,8 @@ from numpy.typing import NDArray
 
 from radcounter.core.experiments import EvidenceClass
 
-from .disposal import apply_disposal_state, disposal_configuration
+from .disposal import apply_disposal_state, contains_released_payload, disposal_configuration
+from .handling import contact_data, path_id, supported_by
 
 FloatArray = NDArray[np.float64]
 
@@ -38,7 +39,7 @@ class PhysicsControllerConfig:
     maximum_angular_speed_rad_s: float = 1.5
     navigation_tolerance_m: float = 0.06
     yaw_tolerance_rad: float = 0.18
-    grasp_distance_m: float = 0.18
+    grasp_distance_m: float = 0.012
     settle_linear_speed_m_s: float = 0.02
     settle_angular_speed_rad_s: float = 0.03
     maximum_navigation_steps: int = 2400
@@ -134,8 +135,6 @@ class IsaacPhysicsRobotController:
             self._articulation.initialize()
         self._grasp_joint_path = f"{robot_body_path}/RadCounterGraspJoint"
         self._grasped_object_path: str | None = None
-        self._grasp_collision_state: dict[str, bool] = {}
-        self._grasp_disable_gravity = False
         self.trace: list[RobotExecutionState] = [self.state]
 
     def _transition(self, state: RobotExecutionState) -> None:
@@ -328,7 +327,7 @@ class IsaacPhysicsRobotController:
         return float(np.linalg.norm(np.asarray(first) - np.asarray(second)))
 
     def grasp(self, object_path: str) -> PhysicsActionReport:
-        from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
         target = self.stage.GetPrimAtPath(object_path)
         if not target or not target.IsValid():
@@ -363,28 +362,35 @@ class IsaacPhysicsRobotController:
                 f"grasp target is {distance:.3f} m away",
                 object_path,
             )
+        body = self.stage.GetPrimAtPath(self.end_effector_path)
+        while not body.IsPseudoRoot() and not body.HasAPI(UsdPhysics.RigidBodyAPI):
+            body = body.GetParent()
+        if body.IsPseudoRoot():
+            return PhysicsActionReport(
+                RobotExecutionState.FAILED, False, 0, "no rigid tool link", object_path
+            )
+        link_path = str(body.GetPath())
+        actors = {path_id(link_path),path_id(object_path)}
+        headers, points = contact_data()
+        if not any(
+            {h.actor0, h.actor1} == actors
+            and any(
+                np.linalg.norm(points[i].impulse) > 1e-5
+                for i in range(h.contact_data_offset, h.contact_data_offset + h.num_contact_data)
+            )
+            for h in headers
+        ):
+            return PhysicsActionReport(
+                RobotExecutionState.FAILED, False, 0, "missing live tool contact", object_path
+            )
         self._transition(RobotExecutionState.GRASPING)
         cache = UsdGeom.XformCache()
-        body_world = cache.GetLocalToWorldTransform(self.stage.GetPrimAtPath(self.robot_body_path))
+        body_world = cache.GetLocalToWorldTransform(body)
         target_world = cache.GetLocalToWorldTransform(target)
         grasp_world = cache.GetLocalToWorldTransform(grasp_prim)
         anchor_world = grasp_world.Transform(Gf.Vec3d())
         local_anchor = body_world.GetInverse().Transform(anchor_world)
         target_anchor = target_world.GetInverse().Transform(anchor_world)
-
-        self._grasp_collision_state.clear()
-        for collision_prim in Usd.PrimRange(target):
-            collision = collision_prim.GetAttribute("physics:collisionEnabled")
-            if collision and collision.HasAuthoredValueOpinion():
-                path = str(collision_prim.GetPath())
-                self._grasp_collision_state[path] = bool(collision.Get())
-                collision.Set(False)
-        rigid_api = PhysxSchema.PhysxRigidBodyAPI.Apply(target)
-        gravity = rigid_api.GetDisableGravityAttr()
-        self._grasp_disable_gravity = (
-            bool(gravity.Get()) if gravity.HasAuthoredValueOpinion() else False
-        )
-        rigid_api.CreateDisableGravityAttr().Set(True)
 
         body_rotation = body_world.ExtractRotationQuat()
         target_rotation = target_world.ExtractRotationQuat()
@@ -392,7 +398,7 @@ class IsaacPhysicsRobotController:
         imaginary = local_rotation.GetImaginary()
 
         joint = UsdPhysics.FixedJoint.Define(self.stage, self._grasp_joint_path)
-        joint.CreateBody0Rel().SetTargets([Sdf.Path(self.robot_body_path)])
+        joint.CreateBody0Rel().SetTargets([Sdf.Path(link_path)])
         joint.CreateBody1Rel().SetTargets([Sdf.Path(object_path)])
         joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*local_anchor))
         joint.CreateLocalPos1Attr().Set(Gf.Vec3f(*target_anchor))
@@ -409,23 +415,12 @@ class IsaacPhysicsRobotController:
         return PhysicsActionReport(self.state, True, 1, "fixed-joint grasp engaged", object_path)
 
     def release(self) -> PhysicsActionReport:
-        from pxr import PhysxSchema
 
         if self._grasped_object_path is None:
             return PhysicsActionReport(RobotExecutionState.FAILED, False, 0, "no object is grasped")
         object_path = self._grasped_object_path
         self._transition(RobotExecutionState.RELEASING)
         self.stage.RemovePrim(self._grasp_joint_path)
-        target = self.stage.GetPrimAtPath(object_path)
-        if target and target.IsValid():
-            PhysxSchema.PhysxRigidBodyAPI.Apply(target).CreateDisableGravityAttr().Set(
-                self._grasp_disable_gravity
-            )
-        for path, enabled in self._grasp_collision_state.items():
-            collision_prim = self.stage.GetPrimAtPath(path)
-            if collision_prim and collision_prim.IsValid():
-                collision_prim.GetAttribute("physics:collisionEnabled").Set(enabled)
-        self._grasp_collision_state.clear()
         self._grasped_object_path = None
         self.stepper.step(render=False)
         self._transition(RobotExecutionState.SETTLING)
@@ -436,13 +431,20 @@ class IsaacPhysicsRobotController:
 
         rigid = RigidPrim(object_path, name="radcounter_settle_target")
         rigid.initialize()
+        actor = path_id(object_path)
+        quiet = 0
         for step in range(1, self.config.maximum_settle_steps + 1):
             linear = self._numpy(rigid.get_linear_velocities())[0]
             angular = self._numpy(rigid.get_angular_velocities())[0]
             if (
                 np.linalg.norm(linear) <= self.config.settle_linear_speed_m_s
                 and np.linalg.norm(angular) <= self.config.settle_angular_speed_rad_s
+                and supported_by(actor)
             ):
+                quiet += 1
+            else:
+                quiet = 0
+            if quiet >= 12:
                 self._transition(RobotExecutionState.COMPLETE)
                 return PhysicsActionReport(
                     self.state, True, step, "released object settled", object_path
@@ -456,7 +458,6 @@ class IsaacPhysicsRobotController:
     def remove_to_disposal_zone(
         self, object_path: str, disposal_zone_path: str
     ) -> PhysicsActionReport:
-        from pxr import Gf, UsdGeom
 
         target = self.stage.GetPrimAtPath(object_path)
         zone = self.stage.GetPrimAtPath(disposal_zone_path)
@@ -471,19 +472,12 @@ class IsaacPhysicsRobotController:
             return PhysicsActionReport(
                 RobotExecutionState.FAILED, False, 0, "object is not removable", object_path
             )
-        cache = UsdGeom.XformCache()
-        object_position = np.asarray(cache.GetLocalToWorldTransform(target).Transform(Gf.Vec3d()))
-        zone_position = np.asarray(cache.GetLocalToWorldTransform(zone).Transform(Gf.Vec3d()))
-        extent = UsdGeom.Boundable(zone).ComputeExtentFromPlugins(UsdGeom.Boundable(zone), 0.0)
-        radius = (
-            1.0
-            if not extent
-            else float(np.linalg.norm(np.asarray(extent[1]) - np.asarray(extent[0])) / 2.0)
-        )
-        if np.linalg.norm(object_position - zone_position) > radius:
-            return PhysicsActionReport(
-                RobotExecutionState.FAILED, False, 0, "object is outside disposal zone", object_path
-            )
+        def contained():
+            return contains_released_payload(self.stage, target, zone,
+                                             held=self._grasped_object_path == object_path)
+        if not contained() or not self.wait_until_settled(object_path).success or not contained():
+            return PhysicsActionReport(RobotExecutionState.FAILED,False,0,
+                "object is not supported inside the disposal zone",object_path)
         try:
             state_change = apply_disposal_state(self.stage, target, disposition)
         except ValueError as error:

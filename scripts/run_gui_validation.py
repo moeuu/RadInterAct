@@ -76,6 +76,9 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--initial-command")
     parser.add_argument(
+        "--record-scene", type=Path, help="Save the displayed treatment trial for optical replay"
+    )
+    parser.add_argument(
         "--confirm-initial-command",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -158,7 +161,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="use one configured isotope for every source in a count-policy trial",
     )
     parser.add_argument(
-        "--lightweight-screen", action="store_true",
+        "--lightweight-screen", action=argparse.BooleanOptionalAction, default=True,
         help="use a 0.4 mm Pb sheet on a steel frame with box-derived mass and inertia",
     )
     parser.add_argument(
@@ -216,6 +219,8 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default=ROOT / "artifacts/gui-validation/latest.json",
     )
     arguments = parser.parse_args(argv)
+    if arguments.record_scene and (not arguments.decontamination_smoke_test or arguments.headless):
+        parser.error("--record-scene requires the visible decontamination smoke test")
     arguments.bundled_runtime = arguments.runtime_config is None
     if arguments.source_isotope is not None and (
         arguments.comparison_policy == "scripted" or not arguments.source_isotope.strip()
@@ -881,6 +886,14 @@ def _activity_total(path: Path) -> float:
 def _treatment_inventory(simulation: Any, decontaminator: Any) -> dict[str, float]:
     """Read evaluator-only surface and waste activity from the current scene."""
     simulation.synchronize()
+    station = getattr(decontaminator, "exchange", None)
+    if station is not None:
+        amounts = station.inventory()
+        return {
+            "surface_activity_bq": float(decontaminator.activity_bq.sum()),
+            "held_activity_bq": float(amounts[:2].sum()),
+            "waste_activity_bq": float(amounts[2:].sum()),
+        }
     tracked_paths = (decontaminator.surface_path, decontaminator.config.waste_source_path)
     activity = {
         source.prim_path: float(np.sum(source.activity_bq))
@@ -2196,7 +2209,12 @@ def _run_validation(
         app.update()
     context = omni.usd.get_context()
     environment_manifest = None
-    if args.decontamination_smoke_test:
+    # The ordinary four-room launcher builds the remote rooms on the base
+    # stage. Importing only the base file would strand the arm behind WallEast.
+    imported_smoke = (
+        args.decontamination_smoke_test and selection.environment_id != "vertical-slice"
+    )
+    if imported_smoke:
         from radcounter.isaac.system_profile import prepare_environment_stage
 
         environment_operation_offset_m = selection.environment_config.translation_world_m
@@ -2220,8 +2238,10 @@ def _run_validation(
         robot_config = replace(
             RealRobotAssetConfig(),
             decon_workbench_center_m=decon_anchor.translation_m,
-            shield_initial_position_m=(0.0, 3.0, ground_primary.translation_m[2]),
-            include_validation_facility=False,
+            shield_initial_position_m=(
+                (0.0, 3.0, ground_primary.translation_m[2]) if imported_smoke else (4.8, 2.8, 0.0)
+            ),
+            include_validation_facility=not imported_smoke,
             countermeasure_spawn_m=ground_primary.translation_m,
             measurement_spawn_m=ground_secondary.translation_m,
         )
@@ -2257,7 +2277,7 @@ def _run_validation(
         args.treatment_model,
         config=robot_config,
     )
-    if args.decontamination_smoke_test:
+    if imported_smoke:
         # This run selects only contact decontamination. Do not leave an
         # unrelated movable validation shield in the imported CAD where its
         # settling motion could be mistaken for task collateral.
@@ -2268,6 +2288,9 @@ def _run_validation(
             from radcounter.isaac.robot.real_robots import author_wipe_station
 
             author_wipe_station(stage, selection)
+    from radcounter.isaac.robot.pad_exchange import ExchangeStation
+    exchange = ExchangeStation(selection.spawn_anchor("wipe-receiver").translation_m)
+    exchange.author(stage, robot_config)
     if args.decontamination_smoke_test:
         assert camera_eye is not None and camera_target is not None
         _configure_decon_room_camera(
@@ -2328,19 +2351,27 @@ def _run_validation(
         config=robot_config,
         articulation=carter_articulation,
     )
+    if args.decontamination_smoke_test and not args.headless:
+        stepper.render_every_physics_steps = 8
     countermeasure_controller.progress_callback = dashboard.update_countermeasure_progress
     measurement_controller.progress_callback = dashboard.update_navigation_progress
     if args.decontamination_smoke_test:
         assert ground_primary is not None and ground_secondary is not None
         measurement_controller.set_initial_pose(ground_secondary.translation_m)
         surface_x, surface_y, _ = robot_config.decon_workbench_center_m
-        staging = countermeasure_controller.navigate_route(
-            (
-                ground_primary.translation_m,
-                (surface_x - 0.98, surface_y - 0.55, ground_primary.translation_m[2]),
-            ),
-            final_yaw_rad=0.0,
-        )
+        approach = (surface_x - 0.98, surface_y - 0.55, ground_primary.translation_m[2])
+        if imported_smoke:
+            route = (ground_primary.translation_m, approach)
+        else:
+            from radcounter.isaac.robot.real_robots import decommissioning_facility_layout
+
+            access = next(
+                route
+                for route in decommissioning_facility_layout().reserved_routes
+                if route.route_id == "primary_decon_route"
+            )
+            route = (*access.waypoints_m[:-1], approach)
+        staging = countermeasure_controller.navigate_route(route, final_yaw_rad=0.0)
     else:
         measurement_controller.set_initial_pose((-4.1, -2.5, 0.0))
         staging = countermeasure_controller.navigate_route(
@@ -2460,7 +2491,8 @@ def _run_validation(
     candidate_config = SceneCandidateConfig(
         dry_wipes_to_storage=True,
         task_detector_path=(
-            "/World/DetectorStations/WallMonitor" if args.decontamination_smoke_test
+            "/World/DetectorStations/WallMonitor" if imported_smoke
+            else "/World/DetectorStations/RemoteDeconRoom" if args.decontamination_smoke_test
             else "/World/DetectorStations/Protected"
         ),
         countermeasure_pose_path=robot_config.panda_base_path,
@@ -2471,7 +2503,7 @@ def _run_validation(
         manipulator_workspace_m=0.95,
         mobile_clearance_m=0.55,
         ignored_collision_paths=(
-            ("/World/Environment",) if args.decontamination_smoke_test else ()
+            ("/World/Environment",) if imported_smoke else ()
         ),
     )
     generator = IsaacActionCandidateGenerator(
@@ -2519,7 +2551,7 @@ def _run_validation(
         resources.remaining_decon_media = 3 * args.decon_duration_s
     decontaminator = ContactDrivenDecontaminator(
         stage,
-        robot_config.decon_tool_path,
+        exchange.pads[0],
         robot_config.decon_surface_path,
         DecontaminationConfig(
             footprint_points_local_m=tuple(
@@ -2530,11 +2562,13 @@ def _run_validation(
             treatment_axis_local=(0.0, 0.0, 1.0),
             max_contact_distance_m=0.045,
             max_surface_speed_m_s=0.35,
-            transfer_mode="transfer_to_waste",
+            transfer_mode="carry_to_waste",
             random_seed=physical_seed,
         ),
     )
 
+    exchange.connect(decontaminator,countermeasure_controller)
+    exchange.notify = lambda event: countermeasure_controller._transition("exchange_" + event)
     if args.fit_loading_bay:
         # The loading position is a declared survey prior. Do not query the
         # current pose, source presence or contents of any simulated object.
@@ -2615,8 +2649,29 @@ def _run_validation(
     dashboard.bind_workflow(services, belief)
 
     if args.decontamination_smoke_test:
+        recorder = None
+        if args.record_scene:
+            from examples.pad_exchange.visuals import Recorder
+
+            recorder = Recorder(
+                args.record_scene,
+                stage,
+                world,
+                decontaminator,
+                f"{selection.profile.display_name}_{args.seed}",
+            )
+            stepper.before_step = recorder.sample
+
+            def report_phase(event):
+                if event.get("phase") and recorder.events[-1][1] != event["phase"]:
+                    recorder.mark(event["phase"])
+                dashboard.update_countermeasure_progress(event)
+
+            countermeasure_controller.progress_callback = report_phase
 
         def cad_window(previous):
+            if recorder:
+                recorder.mark("initial" if previous is None else "after")
             # Observations, public fit and evaluation fields stay separate.
             # The pre-action fit uses the visible site, never its inventory.
             records = services.acquire_measurement(20.0)
@@ -2655,7 +2710,7 @@ def _run_validation(
         # The asset root is the spawn transform. The wheels move base_link.
         robot_before = countermeasure_controller.base_pose()
         panel.update(
-            "Executing Fukushima articulated contact decontamination",
+            "Executing articulated contact decontamination",
             0,
             1,
             _jsonable(candidate.feasibility),
@@ -2678,6 +2733,10 @@ def _run_validation(
             }
         ]
         _, after = cad_window(belief)
+        if recorder:
+            recorder.mark("complete" if result.status == ActionStatus.COMPLETED else "stopped")
+            recorder.save()
+            stepper.before_step = None
         evidence["cad_survey"]["after"] = after
         evidence["operations"][0]["verification"] = after["measurements"]
         activity_after = _activity_total(activity_path)
@@ -2695,22 +2754,33 @@ def _run_validation(
                 activity_before - activity_after, recovered, rel_tol=0.0, abs_tol=1e-5
             ),
             "withdrawn": bool(motion.get("retreat_succeeded")),
+            "physical_storage": len(exchange.events) == 1
+            and after["inventory"]["held_activity_bq"] == 0
+            and recovered > 0,
             "visible_irregular_surface_reduced": activity_after < activity_before,
             "verified_contacts_recorded": accepted_contacts > 0,
             "meaningful_surface_coverage": coverage_fraction >= 0.35,
             "franka_arm_moved": countermeasure_controller.arm_joint_excursion_rad > 0.2,
-            "fukushima_geometry_in_transport": len(simulation.transport.geometry_paths) >= 995,
             "catalog_spawn_stayed_supported": spawn_vertical_drop_m <= 0.15,
-            "separate_validation_facility_absent": not stage.GetPrimAtPath(
-                "/World/RemoteDeconFacility"
-            ).IsValid(),
         }
+        geometry_paths = simulation.transport.geometry_paths
+        if imported_smoke:
+            invariants["fukushima_geometry_in_transport"] = len(geometry_paths) >= 995
+            invariants["separate_validation_facility_absent"] = not stage.GetPrimAtPath(
+                "/World/RemoteDeconFacility"
+            ).IsValid()
+        else:
+            invariants["remote_facility_in_transport"] = any(
+                str(path).startswith("/World/RemoteDeconFacility/") for path in geometry_paths
+            )
         failed = [name for name, passed in invariants.items() if not passed]
         payload = {
             "success": not failed,
-            "mode": "fukushima_decontamination_smoke_test",
+            "mode": ("fukushima" if imported_smoke else "vertical_slice")
+            + "_decontamination_smoke_test",
             "photon_buildup": simulation.configuration.photon_settings,
             "cad_survey": evidence["cad_survey"],
+            "deposits": exchange.events,
             "operations": evidence["operations"],
             "seed": args.seed,
             "work_time_capped": False,
@@ -2766,7 +2836,7 @@ def _run_validation(
         )
         if failed:
             raise DecontaminationSmokeValidationError(
-                f"Fukushima decontamination invariants failed: {failed}", payload
+                f"{selection.environment_id} decontamination invariants failed: {failed}", payload
             )
         return payload
 
@@ -3724,7 +3794,7 @@ def main(argv: list[str] | None = None) -> int:
             # comparisons do not consume the rendered viewport texture.
             "disable_viewport_updates": offline,
             **({"limit_cpu_threads": 4, "extra_args": ["--/app/audio/enabled=false"]}
-               if headless_cad else {}),
+               if headless_cad or args.record_scene else {}),
             "width": 1600,
             "height": 1000,
             "window_width": 1600,

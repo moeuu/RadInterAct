@@ -32,12 +32,13 @@ async function loadExperiment() {
     const [stage, ...cells] = line.split(",");
     return [stage, cells.map(Number)];
   }));
+  const amount = (stage, col) => data.get(stage)[col].toFixed(2);
   const stages = [
-    ["initial", "The survey rover enters the work area.", "All 20 MBq are on the wall. The work probe R has the highest expected rate."],
-    ["held", "The pad sweeps across the irregular surface deposit.", "The first pad holds 17.83 MBq. It is still near the wall, so the expected rate at R remains high."],
-    ["stored", "The released cartridge lies inside the first compartment.", "The cartridge has settled on the case floor. The expected rate at W rises from 2.14 to 236.02 counts/s between the initial survey and the first delivery."],
-    ["shield", "The robot carries the raised screen from room 4 for placement in room 1.", "After the screen is placed, the expected rate at P falls from 9.68 to 8.78 counts/s. The case still holds the first cartridge."],
-    ["final", "The robot brings the second load to the shielded case.", "The second cartridge brings another 1.82 MBq to the case. The expected rate at P rises to 9.49 counts/s. The wall retains 0.35 MBq."]
+    ["initial", "The survey robot approaches the work area.", () => "All 20 MBq are on the wall. The work probe R has the highest expected rate."],
+    ["held", "The loaded pad is still near the wall.", () => `The pad holds ${amount("held", 2)} MBq. It still contributes to the work probe R until the robot drives away.`],
+    ["stored", "The released cartridge rests in the first bay.", () => `The robot has delivered the first cartridge. At W the expected rate rose from ${amount("initial", 5)} to ${amount("stored", 5)} counts/s.`],
+    ["shield", "The robot sets the screen between the case and monitor P.", () => `The case holds the same load. Placing the screen changes P from ${amount("stored", 6)} to ${amount("shield", 6)} counts/s.`],
+    ["final", "The second cartridge drops into the adjacent bay.", () => `The two cartridges hold ${amount("final", 3)} MBq in separate bays. The wall retains ${amount("final", 1)} MBq.`]
   ];
   const buttons = [...experiment.querySelectorAll(".steps button")];
   const frame = document.querySelector("#frame");
@@ -64,7 +65,7 @@ async function loadExperiment() {
     experiment.querySelectorAll(".keys b").forEach((label, i) => {
       label.textContent = values[i].toFixed(2) + " MBq";
     });
-    document.querySelector("#explanation").textContent = explanation;
+    document.querySelector("#explanation").textContent = explanation();
   }
   buttons.forEach((button, index) => button.addEventListener("click", () => select(index)));
   document.querySelector("#jump").addEventListener("click", () => {

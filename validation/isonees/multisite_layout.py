@@ -54,6 +54,8 @@ class Layout:
     @property
     def xyz(self):
         w = np.array(self.receiver)
+        # First seated pad face rests on the 405 mm tray, facing down.
+        emitter = np.r_[w[:2], 0.425]
         face = np.array(self.wall)
         n, t, _ = rotation(self.yaw).T
         side = rotation(self.sheet_yaw)[:, 1]
@@ -70,7 +72,7 @@ class Layout:
                 face - 0.60 * n - 0.30 * t,
                 face - 0.60 * n + 0.30 * t,
             ]
-            + [w + 1.7 * (center + y * side - w) for y in (-0.33, -0.22, 0, 0.22, 0.33)]
+            + [emitter + 1.7 * (center + y * side - emitter) for y in (-0.33, -0.22, 0, 0.22, 0.33)]
             + extra
         )
 

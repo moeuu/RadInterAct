@@ -48,7 +48,17 @@ def read(file):
     with np.load(file, allow_pickle=False) as d:
         data = {
             k: d[k]
-            for k in ("probes", "info", "plate", "geometry", "sources", "sizes", "stamp", "live")
+            for k in (
+                "probes",
+                "info",
+                "plate",
+                "geometry",
+                "sources",
+                "sizes",
+                "stamp",
+                "live",
+                "lid_travel",
+            )
         }
     info = json.loads(data["info"].item())
     if (
@@ -71,11 +81,9 @@ def sections(file, out, workers):
     xyz = m.reshape(-1, 3)
     field = np.full((len(PHASES), len(xyz)), np.nan)
     fixed = np.zeros_like(d["live"])
-    for rows in ([0, 1, 2], [3, 4]):
-        k = rows[0]
-        for j in rows[1:]:
-            for key in ("plate", "geometry", "sizes"):
-                np.testing.assert_array_equal(d[key][k], d[key][j])
+    # A moving lid and two independent cartridge poses make each snapshot distinct.
+    for k in range(len(PHASES)):
+        rows = [k]
         sizes = d["sizes"][k].cumsum()[:-1]
         groups = [np.split(d["sources"][j], sizes) for j in rows]
         for _, _, transport, cfg, _ in replay_states(d, [(k, False)]):

@@ -96,6 +96,7 @@ def simplify(line, threshold=0.04):
 def facilities(folder, out):
     lines = []
     scale = 2.65
+    stopped = False
     for code, title, x0, x1, west, north, height, label_offsets in [
         (
             "F",
@@ -178,6 +179,7 @@ def facilities(folder, out):
                     )
                     node(lines, *pos, text, "fill=black!2")
         if json.loads(d["info"].item())["outcome"] != "complete":
+            stopped = True
             p = xy(poses[-1, 4:6])
             lines.append(
                 r"\draw[RIreference,line width=.75pt] %s--%s %s--%s;"
@@ -249,7 +251,7 @@ def facilities(folder, out):
         lines,
         r"First baseline runs. In A the robot carries the screen from room 4 through 3 and 2 to 1. "
         r"Black and gray bars mark target and pickup. "
-        r"Dotted lines join the receiver to P. In C the cross marks a stop on the return trip.",
+        r"Dotted lines join the first bay to P." + (r" A cross marks a stop." if stopped else ""),
         "facilities",
     )
 
@@ -367,7 +369,9 @@ def wipe(folder, out):
 
 def thickness(d, probe):
     """Central-ray chord lengths only. Finite spheres and scatter enter the plotted rates."""
-    src = np.array(json.loads(d["info"].item())["layout"]["receiver"])
+    info = json.loads(d["info"].item())
+    slot = info["paths"].index("/World/CartridgeA/StoredActivity")
+    src = d["sources"][3, d["sizes"][3, :slot].sum(), :3]
     vec = d["probes"][probe] - src
     distances = {"steel": 0.0, "lead": 0.0}
     for row in d["geometry"][3].splitlines():
@@ -399,7 +403,8 @@ def shield(folder, out):
     node(lines, 38, 55.5, "Receiver to probe paths", "title")
     # Overhead view. Draw from the case in +x (left of this drawing)
     # to the fan of probes at smaller x, with y increasing upwards.
-    w = np.array(layout("F").receiver)
+    slot = json.loads(a["info"].item())["paths"].index("/World/CartridgeA/StoredActivity")
+    w = a["sources"][3, a["sizes"][3, :slot].sum(), :3]
 
     def xy(p):
         return np.array([6.0, 35.0]) + (p[:2] - w[:2]) * [-20, 20]
@@ -421,16 +426,19 @@ def shield(folder, out):
     node(lines, 57, 46.7, "Five probes")
     lines.append(r"\draw[-{Stealth[length=1.4mm]},black!70] (62,46.4)--(67.8,46.4);")
     node(lines, 39, 21.0, "Side view on center ray")
-    # Vertical axis exaggerated to show handle interception.
+    # Map world height to drawing units, including the measured emitting point.
+    h = float(w[2])
+    q = a["probes"][7]
+    sy, ey = 2.5 + 16 * h, 2.5 + 16 * q[2]
     lines += [
         r"\draw[black!45] (3,2.5)--(73,2.5);",
-        r"\draw[black!62] (6,4.1)--(68.9,16.34);",
+        rf"\draw[black!62] (6,{sy:.3f})--(68.9,{ey:.3f});",
         r"\draw[RInative,line width=1.1pt] (43,5.7)--(43,16.9);",
         r"\draw[RInative,line width=1.1pt] (43,11.94)--(48.6,11.94);",
         r"\draw[black!65] (48.4,11.5)--(53.8,7.1);",
     ]
-    dot(lines, 6, 4.1, "RIsource")
-    dot(lines, 68.9, 16.34, "RIreference")
+    dot(lines, 6, sy, "RIsource")
+    dot(lines, 68.9, ey, "RIreference")
     node(lines, 61.0, 5.9, "Handle")
     node(lines, 23.1, 14.7, "Lead sheet")
     lines.append(r"\draw[black!65] (32,14.7)--(42.5,14.7);")
@@ -440,13 +448,15 @@ def shield(folder, out):
     def xaxis(t):
         return 138.7 + 0.128 * t
 
-    def yaxis(v):
-        return 43.2 + v * 5.45
+    unit = 16.0
 
-    for value in (0, -1, -2, -3, -4, -5, -6):
+    def yaxis(v):
+        return 42.4 + v * unit
+
+    for value in (0, -0.5, -1, -1.5, -2):
         y = yaxis(value)
         lines.append(r"\draw[thinrule] (92.0,%.3f)--(185.0,%.3f);" % (y, y))
-        node(lines, 90.4, y, "$%d$" % value, "anchor=east")
+        node(lines, 90.4, y, "$%g$" % value, "anchor=east")
     for ix, (branch, col, title) in enumerate(
         [("nominal", "RInative", "Baseline"), ("release", "RIsource", "Wrist offset")]
     ):
@@ -464,7 +474,7 @@ def shield(folder, out):
             x = xaxis(v) + (-0.82 if ix == 0 else 0.82)
             y = yaxis(row.geant4)
             trace.append((x, yaxis(row.live)))
-            e = row.halfwidth * 5.45
+            e = row.halfwidth * unit
             dot(lines, x + 0.63, y, col, True)
             lines.append(
                 r"\draw[%s,line width=.52pt] %s--%s (%.3f,%.3f)--++(1.6,0) (%.3f,%.3f)--++(1.6,0);"
@@ -487,7 +497,7 @@ def shield(folder, out):
         out,
         "screen-response.tex",
         lines,
-        r"Same first delivery in A-remote. "
+        r"A-remote at fixed recovered activity. We moved the wrist target 95 mm along $y$. "
         r"Left, plan and baseline elevation of the screen (schematic). "
         r"Right, placement minus first delivery. Dots show RadInterAct, squares Geant4 "
         r"with pointwise 95\% intervals. Markers are offset horizontally.",

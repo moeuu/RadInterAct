@@ -33,7 +33,7 @@ To run the same physics without the viewer, replace the last line with the follo
 "$isaac" "$demo/mission.py" --output-directory "$work"
 ```
 
-The four-room layout and irregular deposit use seed 6701. The original 180 mm case cannot accept a rigid 190 × 150 mm cassette. The new station has two 280 × 260 mm openings, a 360 mm sliding cover and a clean cradle. The lid motor is a force-limited prismatic drive. A passive axial slider remains on the wrist.
+The four-room layout and irregular deposit use seed 6701. The station has two 280 × 260 mm openings, a 360 mm sliding cover and a clean cradle. The lid motor is a force-limited prismatic drive. A passive axial slider remains on the wrist.
 
 | Stage | Acceptance condition |
 | --- | --- |
@@ -42,7 +42,7 @@ The four-room layout and irregular deposit use seed 6701. The original 180 mm ca
 | Storage | The full cartridge envelope clears the rim and walls. The pad must receive vertical contact impulses from its assigned floor for 18 consecutive steps at 60 Hz, moving less than 0.4 mm and 0.003 rad per step. |
 | Pickup | A distinct clean cartridge must align with the wrist within 4 mm and 2°. The fingers close on its key. A fixed joint captures the measured relative pose. The robot must lift the cartridge at least 80 mm before enabling a new wipe. |
 
-The latch is a simulated mechanical coupling. Retention does not depend on finger friction alone. The model does not resolve breakaway loads, leakage, secondary transfer or ejection of loose dust. No picker or cleaning efficiency is calibrated to hardware.
+The mechanical latch holds the measured grip until release.
 
 A failed operation halts the sequence. A failed drop cannot earn a transfer. When recorded frames exist, the interrupted run is stored separately in `interrupted.npz`. A completed run writes `motion.npz` with the rigid transforms at 30 Hz, per-face activity snapshots, events in 60 Hz ticks, both contact reports and a five-column activity ledger in Bq (wall, two held inventories, two stored inventories). The point source stays 20 mm behind each face. At seating its inventory changes owner at that same physical location.
 
@@ -59,8 +59,28 @@ blender -b --factory-startup --python-exit-code 1 --python "$demo/film.py" -- --
 ffmpeg -framerate 24 -i film/%04d.png -an -c:v libx264 -pix_fmt yuv420p -g 48 -crf 17 -preset slow -movflags +faststart four-rooms.mp4
 ```
 
-The replay uses Blender 4.5 LTS, the [inspection gallery's CC0 maps](../inspection_gallery#visual-references-and-textures) and the measured rigid poses. Try `--start 336 --end 396` for the first drop. The film compresses travel and wiping. The two falls and the clean pickup play at simulation speed. Industrial lighting, surface finishes and background fittings are visual dressing. The display uses the same active triangles and residual activity as the contact simulation.
+The replay uses Blender 4.5 LTS, the [inspection gallery's CC0 maps](../inspection_gallery#visual-references-and-textures) and the measured rigid poses. Try `--start 336 --end 396` for the first drop. The film compresses travel and wiping. The two falls and the clean pickup play at simulation speed. Lighting and optical surface finishes are applied to the recorded geometry. The display uses the same active triangles and residual activity as the contact simulation.
 
-[Surveys](surveys.py) evaluates five static snapshots of the motion. The first load is sampled just after wiping, and delivery is sampled with the lid closed. Each snapshot uses a synthetic 20 s count window, a 661.657 keV line, the configured gamma-counter, direct and scattered responses, 32,768 histories per source group, 2 counts/s background and 1 µs dead time. The transport mesh includes the room structure, fixed equipment, screen, handle and updated case. Each loaded pad is a separate point emitter. The robot and cartridge self-shielding are omitted. Surveys are offline and do not drive the controller.
+### Replay a GUI recording
 
-The [three-facility study](../../validation/isonees/REPRODUCE.md) uses a smaller case and a position-gated ideal handoff. Its reference calculations and performance tables apply to that version of the experiment. The example here has its own motion, geometry, simulated counts and completion checks.
+For a completed simulation, keep `scene.npz` and `motion.npz` from the same invocation. The following commands reproduce the public four-room run with the actual service camera, wheel rotations, lid travel, cartridges and surface activity. Set `repo` to the checkout root and run Blender from the directory containing the [gallery texture maps](../inspection_gallery#visual-references-and-textures).
+
+```bash
+# Use repo, work and isaac from the preceding steps.
+cd "$work"
+export PYTHONPATH="$repo:$repo/source/extensions/radcounter.isaac:$repo/build/native/python:$repo/scripts:${PYTHONPATH:-}"
+mkdir -p "$work/gui"
+"$isaac" "$repo/validation/isonees/multisite_mission.py" F 6701 nominal \
+    "$work/gui/F_6701_nominal.npz" --asset-root "$ISAAC_ASSETS" --gui \
+    --record-scene "$work/gui/replay"
+"$repo/.venv/bin/python" "$demo/highlights.py" "$work/gui/F_6701_nominal.npz" "$work/gui/replay"
+blender -b --factory-startup --python-exit-code 1 --python "$repo/examples/pad_exchange/film.py" -- \
+    --scene "$work/gui/replay/scene.npz" --motion "$work/gui/replay/motion.npz" \
+    --frames "$work/gui/replay/selection.txt" --samples 9 --width 1920 --jpeg --output "$work/gui/frames"
+ffmpeg -framerate 30 -i "$work/gui/frames/%04d.jpg" -an -c:v libx264 -crf 15 \
+    -pix_fmt yuv420p -movflags +faststart "$work/gui/mission.mp4"
+```
+
+The GUI recorder samples at 30 Hz with a final endpoint sample. The selection file, captions and survey CSV all refer to that run. Use `--frames selection.txt` to render an excerpt from a list of zero-based sample indices, one per line. Choose the video frame rate to match the intended playback speed. The renderer never supplies substitute geometry or interpolates the recorded poses. Each physical setup, including an obstructed bay in a fault test, supplies its own scene. The same recorder is available with `handling_checks.py` and the visible `run_gui_validation.py --decontamination-smoke-test`.
+
+For the [three-facility study](../../validation/isonees/REPRODUCE.md) each survey integrates 21 samples over 20 seconds of continuing physics. For the standalone station example, [surveys.py](surveys.py) scores five static snapshots using the recorded poses, material IDs and emitting triangles.

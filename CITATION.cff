@@ -5,8 +5,8 @@ type: software
 authors:
   - family-names: Morita
     given-names: Eiji
-version: "1.0.0"
-date-released: 2026-12-27
+version: "1.1.0"
+date-released: 2026-12-28
 license: BSD-3-Clause
 repository-code: "https://github.com/moeuu/RadInterAct"
 url: "https://moeuu.github.io/RadInterAct/"

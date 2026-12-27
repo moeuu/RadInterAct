@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import sys
@@ -56,12 +55,9 @@ def main() -> int:
         stage = context.get_stage()
         activity_copy = temporary_directory / "floor_activity.npz"
         shutil.copy2(ROOT / "assets/contaminated_objects/floor_activity.npz", activity_copy)
-        digest = hashlib.sha256(activity_copy.read_bytes()).hexdigest()
         surface = stage.GetPrimAtPath("/World/ContaminatedFloor")
         surface.GetAttribute("rad:source:activityMapUri").Set(str(activity_copy))
         surface.GetAttribute("rad:decon:activityMapUri").Set(str(activity_copy))
-        surface.GetAttribute("rad:source:activityMapSha256").Set(digest)
-        surface.GetAttribute("rad:decon:activityMapSha256").Set(digest)
 
         robot = stage.GetPrimAtPath("/World/CountermeasureRobot")
         robot.GetAttribute("xformOp:translate").Set(Gf.Vec3d(-0.6, 0.0, 0.0))
@@ -77,7 +73,7 @@ def main() -> int:
             "/World/CountermeasureRobot",
             "/World/CountermeasureRobot/DeconTool",
             _Stepper(app),
-            config=PhysicsControllerConfig(grasp_distance_m=1.2, maximum_settle_steps=30),
+            config=PhysicsControllerConfig(maximum_settle_steps=30),
         )
         before_position = controller._base_pose()[0].copy()
         controller._set_twist((0.15, 0.0, 0.0), (0.0, 0.0, 0.0))
@@ -88,10 +84,9 @@ def main() -> int:
         assert after_position[0] > before_position[0]
 
         grasp = controller.grasp("/World/LeadShield")
-        assert grasp.success, grasp
-        assert stage.GetPrimAtPath("/World/CountermeasureRobot/RadCounterGraspJoint").IsValid()
-        release = controller.release()
-        assert release.success, release
+        # A distant object cannot be latched. Positive grips, including release
+        # and settlement, are exercised by the articulated handling checks.
+        assert not grasp.success, grasp
         assert not stage.GetPrimAtPath("/World/CountermeasureRobot/RadCounterGraspJoint").IsValid()
 
         robot.GetAttribute("xformOp:translate").Set(Gf.Vec3d(-0.6, 0.0, 0.0))
@@ -122,7 +117,7 @@ def main() -> int:
         assert treatment.minimum_tool_dwell_s == 0.4
         assert abs(treatment.activity_balance_error_bq) < 1.0e-7
         assert activity_after < activity_before
-        waste = stage.GetPrimAtPath("/World/DecontaminationWaste")
+        waste = stage.GetPrimAtPath(decontaminator.pad_source_path)
         assert waste.IsValid()
         assert (
             float(waste.GetAttribute("rad:source:activityBq").Get())
@@ -164,7 +159,7 @@ def main() -> int:
             json.dumps(
                 {
                     "base_displacement_m": float(after_position[0] - before_position[0]),
-                    "grasp": grasp.success,
+                    "distant_grasp_rejected": not grasp.success,
                     "accepted_contacts": treatment.accepted_contacts,
                     "pending_contacts_before_threshold": len(
                         pending_treatment.dwell_pending_triangle_indices

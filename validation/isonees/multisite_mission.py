@@ -58,7 +58,7 @@ def make_simulation(stage, cfg_data, root_seed, histories):
         path: replace(sim.configuration, buildup_model=replace(model, seed=root_seed + 100_000 * j))
         for j, path in enumerate(paths)
     }
-    if len(paths) > 6 or any(len(s.activity_bq) >= 100_000 for s in sim.sources):
+    if len(paths) > 10 or any(len(s.activity_bq) >= 100_000 for s in sim.sources):
         raise ValueError("source seed range exceeded")
     return sim
 
@@ -96,8 +96,9 @@ def carry_from_staging(execute, destination, final_yaw, note):
 
 
 def run(app, args, folder):
-    from pxr import Gf, UsdGeom
+    from pxr import UsdGeom
     from radcounter.isaac.robot import ContactDrivenDecontaminator, RidgebackFrankaController
+    from radcounter.isaac.robot.pad_exchange import ExchangeStation
     from radcounter.isaac.robot.real_robots import _world_pose
 
     site, branch = args.layout, args.branch
@@ -153,8 +154,9 @@ def run(app, args, folder):
                 kw[key] = matrix @ kw[key]
             return super().execute_decontamination(decontaminator, tuple(path), **kw)
 
+    station = ExchangeStation(site.receiver)
     cfg, stage, world, step, rover, patrol, pad, runtime = setup(
-        app, args, folder, controller=Service, tool=Pad
+        app, args, folder, controller=Service, tool=Pad, exchange=station
     )
     group = transport_group(site.code, args.seed, args.pilot)
     root_seed = 50000000 + 10000000 * group
@@ -170,8 +172,14 @@ def run(app, args, folder):
     triangles = points[np.array(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)]
     unturned = (points - center) @ matrix + center
     bounds = np.stack([unturned.min(0), unturned.max(0)])
-    held = stage.GetPrimAtPath(pad.pad_source_path).GetAttribute("rad:source:activityBq")
-    stored = stage.GetPrimAtPath(pad.config.waste_source_path).GetAttribute("rad:source:activityBq")
+    held = [stage.GetPrimAtPath(path + "/RetainedActivity").GetAttribute("rad:source:activityBq")
+            for path in station.pads]
+    stored = [stage.GetPrimAtPath(path + "/StoredActivity").GetAttribute("rad:source:activityBq")
+              for path in station.pads]
+
+    def inventory():
+        return [pad.activity_bq.sum(), sum(a.Get() for a in held), sum(a.Get() for a in stored)]
+
     screen_mass = stage.GetPrimAtPath(cfg.shield_path).GetAttribute("physics:mass").Get()
     events, poses, windows, ticks, shots = [], [], [], [], []
     monitor = site.xyz
@@ -183,16 +191,37 @@ def run(app, args, folder):
 
         view = FourRoomView(cfg, stage, world, rover, args.movie, args.seed)
 
+    recorder = None
+    if args.record_scene:
+        from examples.pad_exchange.visuals import Recorder
+
+        recorder = Recorder(
+            args.record_scene, stage, world, pad, f"{site.code}_{args.seed}_{branch}"
+        )
+
     def note(event, *values):
+        if recorder:
+            recorder.mark(event)
         row = [event, int(world.current_time_step_index), *values]
         events.append(row)
         print("MISSION", row, flush=True)
 
+    station.notify = note
+    if args.gui:
+        from service_view import service_view
+        paint_gui = service_view(stage, world, cfg, site, station)
+
     def record(final=False):
         nonlocal balance
         tick = int(world.current_time_step_index)
-        inventory = [pad.activity_bq.sum(), held.Get(), stored.Get()]
-        balance = max(balance, abs(sum(inventory) - 20e6))
+        amounts = inventory()
+        if not np.isfinite(amounts).all() or min(amounts) < 0:
+            raise ValueError("invalid inventory")
+        balance = max(balance, abs(sum(amounts) - 20e6))
+        if args.gui:
+            paint_gui(tick, events[-1][0] if events else "start", final)
+        if recorder:
+            recorder.sample()
         if balance > 1e-4:
             raise ValueError("unbalanced transfer")
         sample = tick % 6 == 0 and (not poses or poses[-1][0] != tick)
@@ -206,7 +235,7 @@ def run(app, args, folder):
                 *p,
                 *q,
                 *_world_pose(stage, pad.pad_source_path)[0],
-                *inventory,
+                *amounts,
             ]
             if sample:
                 poses.append(row)
@@ -223,14 +252,14 @@ def run(app, args, folder):
         wall = rows[cfg.decon_surface_path]
         np.testing.assert_allclose(wall.positions_m, triangles.mean(1), atol=1e-6, rtol=0)
         np.testing.assert_allclose(wall.activity_bq, pad.activity_bq, atol=1e-6, rtol=0)
-        np.testing.assert_allclose(
-            rows[pad.config.waste_source_path].positions_m[0], site.receiver, atol=1e-6, rtol=0
-        )
-        for path, bq in (
-            (pad.pad_source_path, held.Get()),
-            (pad.config.waste_source_path, stored.Get()),
-        ):
-            np.testing.assert_allclose(rows[path].total_activity_bq, bq, atol=1e-6, rtol=0)
+        for a in held + stored:
+            path = str(a.GetPrim().GetPath())
+            np.testing.assert_allclose(
+                rows[path].positions_m[0], _world_pose(stage, path)[0], atol=1e-6, rtol=0
+            )
+            np.testing.assert_allclose(rows[path].total_activity_bq, a.Get(), atol=1e-6, rtol=0)
+        if set(rows) != set(paths):
+            raise ValueError("source set changed during exchange")
         geom = ["world " + " ".join(map(str, WORLD[1]))]
         for key, data in partition(stage, cold.transport._geometry.values()):
             geom.append(key + " " + " ".join(format(v, ".16g") for v in data))
@@ -267,6 +296,10 @@ def run(app, args, folder):
         p, q = _world_pose(stage, cfg.shield_path)
         shots.append(
             dict(
+                cartridges=np.stack(
+                    [np.concatenate(_world_pose(stage, path)) for path in station.pads]
+                ),
+                lid_travel=station.lid(),
                 geometry="\n".join(geom) + "\n",
                 sources=sources,
                 sizes=[len(rows[k].activity_bq) for k in paths],
@@ -288,7 +321,7 @@ def run(app, args, folder):
             "plate",
             p.tolist(),
             "inventory",
-            [wall.total_activity_bq, held.Get(), stored.Get()],
+            inventory(),
             flush=True,
         )
 
@@ -327,7 +360,7 @@ def run(app, args, folder):
             )
         )
 
-    def drive(route, *, reverse=False):
+    def drive(route, *, reverse=False, allow_redock=True):
         for i, (x, y, yaw) in enumerate(route):
             motion = rover.navigate_to(
                 (x, y),
@@ -337,7 +370,16 @@ def run(app, args, folder):
             )
             note("base", x, y, motion.success, rover.base_pose().tolist(), motion.message)
             if not motion.success:
-                return False
+                pose = rover.base_pose()
+                if (not allow_redock or reverse or yaw is None or i != len(route)-1
+                        or "stalled" not in motion.message
+                        or np.linalg.norm(pose[:2]-[x,y])>.06 or abs(pose[2]-yaw)>.12):
+                    return False
+                # One wheel-driven retry for a small terminal stick-slip error.
+                # Keep both tolerances and the failed attempt in the trace.
+                note("redock")
+                back = (x-.18*np.cos(yaw),y-.18*np.sin(yaw),yaw)
+                return drive([back],reverse=True) and drive([(x,y,yaw)],reverse=True)
         return True
 
     def patrol_to(points):
@@ -355,7 +397,7 @@ def run(app, args, folder):
 
     def dock():
         approach, stop = [(*(center - d * normal)[:2], heading) for d in (1.46, 0.75)]
-        if drive([approach, stop]):
+        if drive([approach, stop], allow_redock=False):
             return True
         # A small wheel stall can leave the chassis at the position limit
         # with an out-of-tolerance heading. Keep both limits and retry once
@@ -403,34 +445,23 @@ def run(app, args, folder):
         else:
             route = [(-10.65, 0.25, None), (-14.4, 0.35, None), (-14.4, 2.95, None)]
         if second:
-            route += [(wx - 0.91, wy - 1.28, 0.0), (wx - 0.91, wy, 0.0)]
+            route += [(wx - 0.74, wy - 1.40, 0.0), (wx - 0.74, wy, 0.0)]
         else:
-            route += [(wx - 1.68, wy - 1.85, None), (wx - 1.68, wy, 0.0), (wx - 0.91, wy, 0.0)]
+            route += [(wx - 1.68, wy - 1.85, None), (wx - 1.68, wy, 0.0), (wx - 0.74, wy, 0.0)]
         if not drive(route):
             return "carry"
-        lid = stage.GetPrimAtPath("/World/DisposalStorage/WipeReceiver/CapA")
-        offset = lid.GetAttribute("xformOp:translate")
-        closed = offset.Get()
-        offset.Set(closed + Gf.Vec3d(0, 0.24, 0))
-        for x in (wx - 0.38, wx - 0.13):
-            move = rover.move_hand(
-                [x, wy, 0.96], (np.sqrt(0.5), 0, np.sqrt(0.5), 0), tolerance_m=0.02
-            )
-            note("approach", move.success, _world_pose(stage, pad.pad_source_path)[0].tolist())
-            if not move.success:
-                return "wrist"
         try:
-            received = pad.deposit_idealized_pad()
-        except ValueError as error:
+            received = station.store()
+        except (ValueError,RuntimeError) as error:
             note("gate", str(error))
             return "transfer"
-        offset.Set(closed)
         note("deposit", received)
         survey("final" if second else "stored")
         return None
 
     def mission():
         note("start", site.code, args.seed, branch, screen_mass)
+        station.grip()
         if not rover.stow_arm().success:
             return "stow"
         survey_route, park, approach = {
@@ -481,6 +512,11 @@ def run(app, args, folder):
                 (15.6, 7.95, None),
                 (18.7, 7.95, 0.0),
             ]
+        elif site.code=="A":
+            # Complete the turn beside the rack. Enter along the handle axis
+            # so the lightweight panel is not used to straighten the wrist.
+            staging = [(wx-1.70,wy+1.05,None), (sx-1.80, sy-1.35,None),
+                       (sx-1.80,sy,0.)]
         else:
             staging = [(wx - 1.7, wy + 1.05, None), (sx - 0.95, sy - 1.35, None)]
         if not drive(staging):
@@ -517,6 +553,8 @@ def run(app, args, folder):
             "payload_held",
         ):
             placement[field] = getattr(placed, field)
+        placement["grip"] = rover.last_grip
+        placement["settlement"] = rover.last_settlement
         placement["loaded_legs"] = [asdict(leg) for leg in placed.loaded_legs]
         note("place", placed.success, placed.placement_error_m, placed.message)
         if not placed.success:
@@ -529,17 +567,23 @@ def run(app, args, folder):
             return "retreat"
         if not rover.stow_arm().success:
             return "stow after release"
+        staging = [(wx - 3.78, wy - 2.42, None)] if site.code in ("A", "F") else []
+        if not drive([*staging, (wx - .74, wy - 1.40, 0.), (wx - .74, wy, 0.)]):
+            return "spare approach"
+        try:
+            station.load_clean()
+        except (ValueError,RuntimeError) as error:
+            note("spare", str(error))
+            return "spare pickup"
+        if not rover.stow_arm().success:
+            return "spare stow"
+        note("return")
         if site.code in ("A", "F"):
-            route = [(-1.43, -1.48, None), (5.1, -1.5, None), *approach]
+            route = [(1.6,-1.48,0.),(5.1, -1.5, None), *approach]
         elif site.code == "B":
-            route = [(-15.4, 0.32, None), (-12.25, 0.20, None), (-10.6, -1.1, heading)]
+            route = [(wx - .74, .20, 0.), (-10.6, -1.1, heading)]
         else:
-            route = [
-                (-16.55, 3.63, None),
-                (-14.4, 3.45, None),
-                (-14.4, 0.32, None),
-                (-10.6, -1.1, 0),
-            ]
+            route = [(-14.4, 3.45, None),(-14.4, 0.32, None),(-10.6, -1.1, 0)]
         if not drive(route) or not dock():
             return "return"
         return wipe_and_store(True) or "complete"
@@ -578,6 +622,8 @@ def run(app, args, folder):
         count_seed=count_seed,
         reports=reports,
         placement=placement,
+        deposits=station.events,
+        exchange="two-bay",
         paths=paths,
         seeds=source_seeds,
         events=events,
@@ -605,6 +651,9 @@ def run(app, args, folder):
         **{key: np.array([x[key] for x in shots]) for key in shots[0]},
         **recording,
     )
+    if recorder:
+        recorder.mark(outcome)
+        recorder.save()
     print("END", outcome, info["mobile_m"], info["carrier_m"], info["elapsed"], flush=True)
 
 
@@ -614,13 +663,22 @@ def main():
     p.add_argument("seed", type=int)
     p.add_argument("branch", choices=BRANCHES)
     p.add_argument("output", type=Path)
+    p.add_argument("--record-scene", type=Path)
     p.add_argument("--pilot", action="store_true")
+    p.add_argument(
+        "--gui", action="store_true", help="Draw the live multi-site mission on the Isaac viewport"
+    )
     p.add_argument("--asset-root", required=True)
     p.add_argument(
         "--movie", type=Path, help="Capture the four-room baseline on an isolated X11 display"
     )
     args = p.parse_args()
+    if args.record_scene and args.movie:
+        p.error("record the unchanged scene separately from wheel instrumentation")
+    if args.record_scene and not args.gui:
+        p.error("--record-scene requires --gui to capture the displayed camera")
     args.wheel_reports = bool(args.movie)
+    args.benchmark = True
     if args.movie:
         if args.site != "F" or args.branch != "nominal" or args.pilot:
             p.error("the instrumented view follows the A-remote nominal mission")
@@ -640,8 +698,8 @@ def main():
     with TemporaryDirectory() as td:
         app = SimulationApp(
             dict(
-                headless=not args.wheel_reports,
-                disable_viewport_updates=not args.wheel_reports,
+                headless=not (args.wheel_reports or args.gui),
+                disable_viewport_updates=not (args.wheel_reports or args.gui),
                 **(
                     dict(width=1280, height=720, window_width=1904, window_height=1160)
                     if args.movie

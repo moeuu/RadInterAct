@@ -184,13 +184,30 @@ def verify(data, info):
         wall = groups["/World/DeconWorkSurface"]
         max_origin = max(max_origin, np.linalg.norm(wall[:, :3] - centers, axis=1).max())
         np.testing.assert_array_equal(data["residual"][i], wall[:, 3])
-        bin_pos = groups["/World/DecontaminationWaste"]
-        (pad,) = [v for k, v in groups.items() if k.endswith("RetainedActivity")]
-        np.testing.assert_allclose(bin_pos[0, :3], site.receiver, atol=1e-6, rtol=0)
-        np.testing.assert_allclose(pad[0, :3], states[i, 10, -10:-7], atol=1e-6, rtol=0)
-        np.testing.assert_allclose(
-            wall[:, 3].sum() + bin_pos[0, 3] + pad[0, 3], 20e6, rtol=0, atol=1e-4
-        )
+        if info.get("exchange") != "two-bay":
+            raise ValueError("expected two physical cartridges")
+        active = [wall[:, 3].sum()]
+        for name, pose in zip(("CartridgeA", "CartridgeB"), data["cartridges"][i], strict=True):
+            origin = pose[:3] + angular(pose[3:]) @ [0.0, 0.0, -0.020]
+            amounts = []
+            for label in ("RetainedActivity", "StoredActivity"):
+                point = groups[f"/World/{name}/{label}"][0]
+                np.testing.assert_allclose(point[:3], origin, atol=1e-6, rtol=0)
+                if point[3] < 0:
+                    raise ValueError("negative cartridge activity")
+                amounts.append(point[3])
+            if amounts[0] and amounts[1]:
+                raise ValueError("duplicated activity between held and stored")
+            if amounts[0]:
+                np.testing.assert_allclose(origin, states[i, 10, -10:-7], atol=1e-6, rtol=0)
+            active.extend(amounts)
+        if len(active) != 5 or "/World/DecontaminationWaste" in groups:
+            raise ValueError("untracked storage")
+        if labels[i] in ("initial", "stored", "shield", "final") and (
+            active[1] or active[3] or abs(data["lid_travel"][i]) > 0.001
+        ):
+            raise ValueError("unexpected open or incomplete storage")
+        np.testing.assert_allclose(sum(active), 20e6, atol=1e-4, rtol=0)
         max_center = max(max_center, screen_error(data["plate"][i], data["geometry"][i]))
     for i, (command, target) in enumerate(data["commands"]):
         shift = np.zeros_like(command)

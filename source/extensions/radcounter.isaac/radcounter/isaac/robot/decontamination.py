@@ -46,7 +46,7 @@ class DecontaminationConfig:
     max_contact_distance_m: float = 0.035
     max_normal_angle_deg: float = 25.0
     max_surface_speed_m_s: float = 0.3
-    transfer_mode: Literal["discard", "transfer_to_waste", "carry_to_waste"] = "transfer_to_waste"
+    transfer_mode: Literal["discard", "transfer_to_waste", "carry_to_waste"] = "carry_to_waste"
     waste_source_path: str = "/World/DecontaminationWaste"
     random_seed: int = 19
     recontamination_rate_bq_s: float = 0.0
@@ -246,6 +246,8 @@ class ContactDrivenDecontaminator:
                     raise ValueError("missing wipe receiver")
             if self.config.transfer_mode == "carry_to_waste":
                 self.prepare_wipe_receiver()
+            elif stage.GetPrimAtPath(self.tool_path + "/StoredActivity"):
+                raise ValueError("cartridges must retain material until seating")
 
     @staticmethod
     def _attribute(prim: Any, name: str, default: object = None) -> object:
@@ -498,10 +500,12 @@ class ContactDrivenDecontaminator:
 
     def prepare_wipe_receiver(self) -> None:
         """Declare the public receiver before treatment, even for zero recovery."""
-        if self.config.transfer_mode in ("transfer_to_waste", "carry_to_waste"):
-            self._transfer_to_waste(0.0)
         if self.config.transfer_mode == "carry_to_waste":
             self._credit_pad(0.0)
+        elif self.config.transfer_mode == "transfer_to_waste":
+            if self.stage.GetPrimAtPath(self.tool_path + "/StoredActivity"):
+                raise ValueError("cartridges must retain material until seating")
+            self._transfer_to_waste(0.0)
 
     @property
     def pad_source_path(self) -> str:
@@ -574,30 +578,6 @@ class ContactDrivenDecontaminator:
         amount = self._move_inventory(pad, stored)
         exchange.commit()
         return amount
-
-    def deposit_idealized_pad(self) -> float:
-        """Prescribed position gate for reproducing the archived study only."""
-        from pxr import Gf, UsdGeom
-
-        if self.config.transfer_mode != "carry_to_waste" or self._wipe_receiver:
-            raise ValueError("pad deposit requires the open disposal zone")
-        zone = self.stage.GetPrimAtPath(self._waste_disposal.zone_path)
-        pad = self.stage.GetPrimAtPath(self.pad_source_path)
-        storage = self.stage.GetPrimAtPath(self._waste_disposal.storage_prim_path)
-        waste = self.stage.GetPrimAtPath(self.config.waste_source_path)
-        if not (zone and zone.IsA(UsdGeom.Cube) and storage and pad and waste):
-            raise ValueError("missing pad or configured receiver")
-        cache = UsdGeom.XformCache()
-        position = cache.GetLocalToWorldTransform(pad).Transform(Gf.Vec3d())
-        center = cache.GetLocalToWorldTransform(waste).Transform(Gf.Vec3d())
-        local = cache.GetLocalToWorldTransform(zone).GetInverse().Transform(position)
-        half = float(UsdGeom.Cube(zone).GetSizeAttr().Get()) / 2
-        if not (max(abs(local[0]), abs(local[1])) <= half and
-                0 <= position[2] - center[2] <= 1.20):
-            raise ValueError("pad outside receiver")
-        if self.stage.GetPrimAtPath(self.tool_path + "/StoredActivity"):
-            raise ValueError("an exchange cartridge requires physical seating")
-        return self._move_inventory(pad, waste)
 
     @staticmethod
     def _move_inventory(pad, waste) -> float:

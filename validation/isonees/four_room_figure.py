@@ -1,9 +1,4 @@
-"""Extract synchronized GUI frames and measured-rate sections for Fig. 5.
-
-The episode is a filmed repeat of the first A-remote baseline. Only the
-camera region of the captured X11 frames is printed. No robot rendering
-or interpolation is performed by this script.
-"""
+"""Build the figure from one mission, its optical replay and its measured-rate sections."""
 
 import json
 import subprocess
@@ -16,40 +11,42 @@ from multisite_layout import PHASES
 from multisite_state import rooms
 from survey_figure import FFMPEG, PALETTE, png
 
-# Seconds from GUI start, expected camera, occupied room, crop (x,y,w,h).
-# Exact integer frame numbers follow the simulation clock sampled at 30 Hz.
-SHOTS = (
-    (32.0, "bay", 3, (215, 12, 960, 768)),
-    (101.0, "pad", 2, (238, 0, 960, 768)),
-    (233.1, "handoff", 1, (150, 8, 960, 768)),
-    (385.0, "rack", 4, (240, 8, 960, 768)),
-    (634.0, "place", 1, (165, 22, 960, 768)),
-    (760.0, "pad", 2, (246, 0, 960, 768)),
-)
 
+def frames(recording, movie, out):
+    """Use recorded physics ticks even where the public video compresses travel."""
+    selected = np.loadtxt(recording / "selection.txt", dtype=int)
+    with np.load(recording / "motion.npz") as r:
+        events = {}
+        for k, name in json.loads(r["events"].item()):
+            events.setdefault(name, []).append(k)
+        tick = r["frames"][selected]
+        names = r["paths"].tolist()
+        transforms = r["track"][selected]
 
-def frames(record, movie, out):
-    ox, oy = record["rects"][1, :2] - record["rects"][0, :2]
-    data = record["camera"]
+        def xy(path):
+            return transforms[:, names.index("/World/" + path), 3, :2]
+
+        survey = xy("MeasurementRobot/chassis_link")
+        robot = xy("CountermeasureRobot/base_link")
+        plate = transforms[:, names.index("/World/LeadShield"), 3, :3]
+    shots = [
+        (tick[41], survey, 3, "Survey"),
+        (events["wipe"][0] + 940, robot, 2, "First wipe"),
+        (events["release"][0] + 40, robot, 1, "Storage"),
+        (tick[np.flatnonzero(plate[:, 2] > 0.18)[0]] + 100, robot, 4, "Carry"),
+        (events["place"][0] - 318, robot, 1, "Placement"),
+        (events["wipe"][1] + 860, robot, 2, "Second wipe"),
+    ]
     command = FFMPEG.copy()
     chain = []
-    for index, (sec, view, number, crop) in enumerate(SHOTS):
-        frame = round(sec * 30)
-        row = data[frame]
-        np.testing.assert_equal(row[0] - data[0, 0], 2 * frame)
-        xy = row[1:3] if index == 0 else row[4:6]
-        if record["views"][frame] != view or int(rooms(xy)) != number or not row[-1]:
-            raise ValueError(f"wrong frame for {view}")
-        if view == "rack" and row[9] < 0.05:
-            raise ValueError("the screen must be raised")
-        x, y, w, h = crop
-        if x < 0 or y < 0 or x + w > 1408 or y + h > 792 or 4 * w != 5 * h:
-            raise ValueError("invalid frame crop")
-        command += ["-threads", "2", "-ss", str(frame / 30), "-i", str(movie)]
-        chain.append(
-            f"[{index}:v]crop={w}:{h}:{ox + x}:{oy + y},"
-            f"scale=600:480:flags=lanczos,setsar=1[a{index}]"
-        )
+    for i, (target, position, room, title) in enumerate(shots):
+        at = int(np.argmin(abs(tick - target)))
+        if int(rooms(position[at])) != room or (i == 3 and plate[at, 2] < 0.12):
+            raise ValueError(f"wrong room or load at {title}")
+        print(title, room, int(tick[at]), round(tick[at] / 60, 2), at)
+        command += ["-threads", "2", "-ss", str(at / 30), "-i", str(movie)]
+        left = (284, 284, 284, 554, 86, 284)[i]
+        chain.append(f"[{i}:v]crop=1350:1080:{left}:0,scale=600:480:flags=lanczos,setsar=1[a{i}]")
     order = "".join(f"[a{n}]" for n in range(6))
     pos = "|".join(f"{624 * n}_0" for n in range(6))
     chain.append(order + f"xstack=inputs=6:layout={pos}:fill=white[out]")
@@ -96,29 +93,31 @@ def fields(data, out):
     png(out / "four_room_key.png", scale.repeat(18, axis=0))
 
 
-def generate(record, archive, movie, sections, out):
-    with np.load(record) as rec, np.load(archive) as orig, np.load(sections) as maps:
+def generate(record, recording, movie, sections, out):
+    out.mkdir(parents=True, exist_ok=True)
+    with (
+        np.load(record) as rec,
+        np.load(recording / "motion.npz") as motion,
+        np.load(sections) as maps,
+    ):
         meta = json.loads(rec["info"].item())
-        orig_meta = json.loads(orig["info"].item())
-        if meta["outcome"] != "complete" or meta["seed"] != 6701 or meta["branch"] != "nominal":
+        if str(motion["label"]) != record.stem or meta["outcome"] != "complete":
             raise ValueError("unexpected A-remote sequence")
-        if maps["phases"].tolist() != list(PHASES) or meta["windows"] != orig_meta["windows"]:
-            raise ValueError("GUI and benchmark surveys differ")
-        # Reuse a map only if both its material and its emitting states are identical.
-        for key in ["stamp", "geometry", "sources", "probes", "plate", "live"]:
-            np.testing.assert_array_equal(rec[key], orig[key])
+        if maps["phases"].tolist() != list(PHASES):
+            raise ValueError("unexpected survey order")
         np.testing.assert_array_equal(maps["stamp"], rec["stamp"])
         np.testing.assert_array_equal(maps["live"], rec["live"])
+        print("survey times", (rec["stamp"] - int(motion["first_tick"])) / 60)
         print("survey   R   W   P    P counts")
         for w in meta["windows"]:
             print(w["stage"], *(f"{x / 20:.2f}" for x in w["expected"][1:4]), w["counts"][3])
-        frames(rec, movie, out / "four_room_frames.png")
+        frames(recording, movie, out / "four_room_frames.png")
         fields(maps, out)
 
 
 if __name__ == "__main__":
     p = ArgumentParser(description=__doc__)
-    for name in ("record", "archive", "movie", "sections", "out"):
+    for name in ("record", "recording", "movie", "sections", "out"):
         p.add_argument(name, type=Path)
     args = p.parse_args()
     generate(**vars(args))

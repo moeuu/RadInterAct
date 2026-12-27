@@ -696,11 +696,29 @@ interrupted drop must leave the activity on the cartridge. The stored
 emitter stays in that same physical frame. The other cartridge must pass
 alignment and lift checks before enabling a second contact pass.
 
-The archived study calls `deposit_idealized_pad()` for its prescribed
-projection and 0 to 1.20 m height gate. Report that model separately.
-Keep the instant-transfer and discard controls distinct. Check all
-inventories on the same physics tick. Do not give the motion controller
-the private activity or claim a calibrated recovery efficiency.
+Use the same station in interactive treatment, CAD validation and the
+matched facility missions. Arm height and aperture proximity cannot
+transfer an inventory. Retain material by default on the actual tool.
+Instant credit and discard are explicit controls for isolated calculations. Never fall back to them on
+a failed delivery. Initialize the held and stored point of each pad
+before the first observation. Keep them on its rigid frame and give
+each emitter a disjoint launch range. Do not create a second copy at a
+fixed case center. Preserve the per-pad inventory and lid displacement
+in recorded states. The solid steel cover uses its actual volume and
+density for its mass (27.36 kg) and principal moments.
+
+The articulated service key has a simulated mechanical latch. Align the
+open jaws within 4 mm before closing, measure the aperture and require
+both fingers to load the handle for at least three consecutive steps.
+Use the measured attachment transform. Check the live joint, the enabled flag
+and the payload target while driving and before release. On loss, stop and
+report the payload as lost. A missed jaw, sole proximity or a
+commanded closure must not lift anything. Leave the handle available for
+contacts with the room. Release without resetting linear or angular
+velocity. Test support, low motion and orientation over the final 12
+steps separately from position and arm withdrawal. A displaced but
+stable plate retains its measured pose for transport. Use full containment
+and sustained support for disposal. Never disable a source in midair.
 
 For the held-out panels, a commanded raster or target is never evidence of
 contact or of final pose. Reweighting a measured exposure map is valid only
@@ -711,7 +729,7 @@ Require matching per-bin outputs, including across rotations and joint edits.
 
 ## Controlled studies of contact resolution and scene changes
 
-The opt-in experiments in the extended study
+The opt-in experiments in [the extended study](../validation/isonees/extension/README.md)
 use the existing visible deposit, actuator, load, speed and dwell checks.
 
 * On the wall, conserve activity in each parent cell when splitting a
@@ -756,6 +774,45 @@ use the existing visible deposit, actuator, load, speed and dwell checks.
   withhold the evaluation probes from all fitted choices.
 
 ## Matched multisite executions
+
+Use the two physical bays for both passes. Define the screen transect
+from the first tray at a nominal emission height of 0.425 m before the
+run. Keep station positions fixed throughout. For the static Geant4
+comparison, check displacement of frame corners over each survey against
+10 micrometres (one fortieth of the facing thickness). Quaternions are
+unitless and their signs can flip without any motion. Preserve stopped
+states and flag them separately. During final docking a small wheel stall
+may trigger one axial backoff and retry with unchanged tolerances. Keep
+the missed goal and actual recovery in the trace.
+
+For commissioning run `validation/isonees/handling_checks.py` with
+`nominal`, `open`, `one_jaw`, `offset`, `drop`, `tip` and `blocked`. The drop
+fault opens the jaws after loss of the latch at travel height. Test the
+resulting fall and the retained-load flag. Use
+`multisite_mission.py --pilot --gui` for A, F, B and C. Confirm the
+fixed-point surveys and the actual stage, including occlusion from
+walls and pipes, before launching the matched runs.
+
+In the final survey, a spatial control may reweight both loads at the
+first measured position, with all other sources and materials unchanged.
+Apply the detector response and dead time to each total before differencing.
+This control must never write to the live stage or the ledger.
+
+For a single wipe, use the selected stage. In the ordinary vertical slice,
+compose the remote rooms and enter along the reserved corridor. Make the
+last pivot west of the service drum and approach the receiver head-on.
+A deposit accompanied by motion of a bystander object fails the test.
+On the imported building use its original anchors and collision geometry.
+A missed receiver approach within 60 mm and 0.12 rad may trigger one
+180 mm wheel-driven backoff after a stall. The same 25 mm target applies
+on both attempts.
+
+For a GUI replay record the visible USD primitives and their rigid frames
+at the start, then capture the live camera, poses and per-face activity on
+the same clock. Use the same execution for the rendered movie. Only optical
+shading, lighting and sampling may differ. Never dress the scene, add
+obstacles, hide objects or adjust paths or source positions for the movie.
+Resolve additional surface maps relative to the authored stage.
 
 * In `validation/isonees/multisite_mission.py`, express the six scan lanes
   and the pad normal in the work face's local frame. The tilted service wall

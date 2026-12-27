@@ -20,6 +20,15 @@ environments:
       decon-surface:
         kind: work_surface
         translation_m: [14.39, 0.80, 1.15]
+      wipe-receiver:
+        kind: receiver
+        translation_m: [2.35, 0.94, 0.10]
+      wall-monitor:
+        kind: detector
+        translation_m: [13.79, 0.80, 1.15]
+      recovery-monitor:
+        kind: detector
+        translation_m: [2.35, 0.94, 1.06]
       inspection-camera-eye:
         kind: camera
         translation_m: [10.25, -2.10, 2.75]

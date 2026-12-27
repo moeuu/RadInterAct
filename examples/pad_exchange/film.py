@@ -1,9 +1,8 @@
-"""Path-traced replay of the 60 Hz four-room service mission in Blender 4.5."""
+"""Path trace a recorded mission, retaining its visible geometry and camera poses."""
 
 import argparse
 import json
 import sys
-from math import pi, sin
 from pathlib import Path
 
 import bpy
@@ -26,16 +25,28 @@ SLIDE = "/World/DisposalStorage/WipeReceiver/Slide"
 def finish(part):
     path = part["path"]
     name = path.split("/")[-1]
-    if path.startswith("/World/Plant/"):
+    if path.startswith(("/World/Environment/", "/World/Building/")):
+        if part.get("transport") == "steel":
+            return "liner"
+        return "deck" if "floor" in path.lower() else "cement"
+    if path.startswith(("/World/Plant/", "/World/RemoteDeconFacility/")):
         if "Floor" in name:
             return "deck"
-        if "Wall" in name or name in {"West", "End0", "End1"}:
+        if "Tank" in name or name == "ServiceWall" or "Bridge" in name:
+            return "liner"
+        if (
+            part.get("transport") == "concrete"
+            or "Wall" in name
+            or name in {"West", "End0", "End1"}
+        ):
             return "cement"
         if "Drum" in name:
             return "oxide"
         if "Pipe" in name:
             return "worn"
         return "zinc"
+    if path == "/World/Block":
+        return "wire"
     if "Cartridge" in path:
         return {"Pad": "foam", "Socket": "amber", "Key": "steel", "Back": "gunmetal"}[name]
     if "WipeReceiver" in path:
@@ -44,11 +55,13 @@ def finish(part):
         if name.startswith(("End", "Side", "Floor")):
             return "case"
         return "steel"
-    if "/LeadShield/" in path:
+    if "/LeadShield/" in path or "/StagingLeadShield/" in path:
         if name == "Handle":
             return "enamel"
         return "lead" if name == "Plate" else "gunmetal"
     if "/MeasurementRobot/" in path:
+        if name == "GammaDetector":
+            return "enamel"
         if name in ("top_body", "Case"):
             return "paint"
         if name in ("skirt", "Lenses"):
@@ -57,7 +70,7 @@ def finish(part):
     if "Mecanum" in path:
         return "silver" if name == "Hub" else "tread"
     if name.startswith("panda_"):
-        return "gunmetal" if "finger" in name or name.endswith(("link0", "link7")) else "ivory"
+        return "ivory"
     if "yellow" in part["material"]:
         return "enamel"
     return "gunmetal" if name in {"Bumper", "Undertray"} else "black"
@@ -78,8 +91,7 @@ def build(archive, bodies):
         key = finish(part)
         if part["type"] == "Cube":
             size = part["size"] * scale
-            bevel = min(0.004, min(size) * 0.1)
-            g.box(center, size, key, bevel, q.to_matrix())
+            g.box(center, size, key, 0, q.to_matrix())
         elif part["type"] == "Cylinder":
             axis = "XYZ".index(part["axis"])
             g.cyl(
@@ -112,10 +124,28 @@ def build(archive, bodies):
             if path == str(archive["surface"]):
                 obj.visible_shadow = False
                 surface = paint(mesh, archive["color"])
+            elif token + "bq" in archive:
+                paint(mesh, archive[token + "rgb"])(archive[token + "bq"], archive[token + "bq"])
             else:
-                mesh.materials.append(g.MATERIALS[key][0])
+                mat, scale = g.MATERIALS[key]
+                mesh.materials.append(mat)
+                if any(n.type == "TEX_IMAGE" for n in mat.node_tree.nodes):
+                    # Texture coordinates only. Preserve the CAD mesh, including its boundaries.
+                    world = pts @ np.asarray(m)[:3, :3].T + np.asarray(m)[:3, 3]
+                    corners = np.cumsum(lengths) - lengths
+                    verts = world[indices]
+                    normal = np.cross(
+                        verts[corners + 1] - verts[corners], verts[corners + 2] - verts[corners]
+                    )
+                    major = np.repeat(np.abs(normal).argmax(axis=1), lengths)
+                    uv = np.take_along_axis(verts, (major[:, None] + [1, 2]) % 3, axis=1) / scale
+                    mesh.uv_layers.new(name="UVMap").data.foreach_set(
+                        "uv", uv.astype(np.float32).ravel()
+                    )
                 if "panda" in path or name == "Tread":
                     mesh.polygons.foreach_set("use_smooth", np.ones(len(lengths), dtype=bool))
+        else:
+            raise ValueError(f"unhandled visible primitive at {path} ({part['type']})")
     if surface is None:
         raise RuntimeError("No activity-bearing surface")
     return surface
@@ -138,7 +168,13 @@ def paint(mesh, colors):
     mesh.materials.append(material)
 
     def update(activity, initial):
-        frac = np.clip(activity / initial, 0, 1)
+        frac = np.clip(
+            np.divide(
+                activity, initial, out=np.zeros_like(initial, dtype=float), where=initial > 0
+            ),
+            0,
+            1,
+        )
         alpha = np.where(frac < 0.10, 0, np.maximum(0.12, np.clip((frac - 0.1) / 0.9, 0, 1) ** 2.2))
         tint = (colors - [0.42, 0.46, 0.52]) * (frac**2.4)[:, None] + [0.42, 0.46, 0.52]
         rgba = np.column_stack([tint, alpha]).astype(np.float32)
@@ -148,189 +184,25 @@ def paint(mesh, colors):
     return update
 
 
-def details():
-    from gallery import cabinet, flange
-
-    for x, y in (
-        (-0.98, 3.65),
-        (0.02, 3.65),
-        (3.1, 3.65),
-        (4.08, 3.65),
-        (13.1, 3.15),
-        (19.28, 9.63),
-        (18.33, 9.63),
-        (-3.94, 3.65),
-        (5.25, -3.65),
-    ):
-        cabinet(x, y, "AUX")
-    for x0, x1, y, sign in (
-        (-5.88, 5.87, 3.88, -1),
-        (-5.84, 5.78, -3.87, 1),
-        (17.12, 21.86, 9.88, -1),
-        (9.65, 14.35, -2.38, 1),
-        (9.68, 14.20, 3.38, -1),
-    ):
-        w = x1 - x0
-        for z, col, r in [(2.32, "silver", 0.068), (2.57, "worn", 0.105), (2.77, "green", 0.045)]:
-            line_y = y + sign * 0.224
-            g.rod((x0, line_y, z), (x1, line_y, z), r, col, 32)
-            for x in np.arange(x0 + 0.54, x1 - 0.2, 1.51):
-                g.cyl((x, line_y, z), g.X, r + 0.009, 0.052, "zinc", 24)
-            flange((x0 + w * 0.58, line_y, z), g.X, r)
-        if y == 3.38:
-            continue
-        g.box((x0 + w / 2, y, 0.178), (w, 0.074, 0.356), "kerb")
-        for h in (0.72, 0.81):
-            g.rod((x0, y + sign * 0.055, h), (x1, y + sign * 0.055, h), 0.019, "steel")
-        for x in np.arange(x0 + 0.53, x1 - 0.2, 1.63):
-            g.box((x, y + sign * 0.22, 2.185), (0.057, 0.43, 0.065), "gunmetal")
-            g.box((x, y + sign * 0.032, 1.546), (0.045, 0.085, 2.83), "steel")
-        for x in np.arange(x0 + 0.42, x1 - 0.22, 2.56):
-            g.box((x, y + sign * 0.082, 1.30), (0.42, 0.133, 0.59), "steel")
-            g.box((x, y + sign * 0.158, 1.30), (0.37, 0.049, 0.56), "paint")
-            g.box((x, y + sign * 0.185, 1.31), (0.26, 0.01, 0.14), "amber")
-            g.label("HV", (x, y + sign * 0.193, 1.32), 0.115, sign * g.Y)
-    for x, y in ((1.32, 3.51), (1.96, 3.51), (4.99, 3.5), (-2.33, 3.47), (20.92, 9.21)):
-        g.rod((x, y, 0.10), (x, y, 2.55), 0.096, "worn", 32)
-        g.cyl((x, y, 0.077), g.Z, 0.158, 0.15, "green")
-        for z in (0.21, 0.45, 1.97, 2.38):
-            g.cyl((x, y, z), g.Z, 0.107, 0.067, "gunmetal", 24)
-        flange((x, y, 0.57), g.Z, 0.096)
-        g.cyl((x, y - 0.083, 1.25), g.Y, 0.073, 0.246, "green")
-        g.ring((x, y - 0.215, 1.25), g.Y, 0.15, 0.012, "wheel")
-        for j in range(4):
-            a = j * pi / 2
-            g.rod(
-                (x, y - 0.215, 1.25),
-                (x + 0.15 * sin(a), y - 0.215, 1.25 + 0.15 * np.cos(a)),
-                0.009,
-                "wheel",
-            )
-    # Removable nonstructural coatings and equipment markings.
-    for x, y, tag in ((14.36, 1.65, "02"), (21.86, 7.77, "04"), (5.864, 1.41, "01")):
-        g.box((x, y, 1.667), (0.04, 0.437, 0.27), "green")
-        g.label(tag, (x - 0.027, y, 1.67), 0.34, -g.X, "chalk")
-        for j in range(5):
-            g.box(
-                (x, y - 0.28 + j * 0.14, 0.423), (0.012, 0.082, 0.26), "amber", 0, g.rot(-0.38, "X")
-            )
-    for x, y in ((2.8, 2.16), (12.72, 3.08), (18.98, 9.32)):
-        g.box((x, y, 2.68), (1.85, 0.125, 0.165), "zinc")
-        g.box((x, y, 2.598), (1.73, 0.112, 0.02), "strip")
-    # A recessed steel kick plate and a cable conduit flank the work patch.
-    g.box((14.375, 0.75, 0.241), (0.038, 5.25, 0.476), "kerb")
-    for h in (0.56, 0.625):
-        g.rod((14.33, -2.21, h), (14.33, 3.25, h), 0.019, "zinc")
-    for y in (-0.14, 1.891):
-        g.rod((14.328, y, 0.66), (14.328, y, 2.05), 0.026, "zinc")
-        for h in (0.74, 1.91):
-            g.cyl((14.328, y, h), g.Z, 0.037, 0.034, "gunmetal")
-
-
-def dressing():
-    # Visual fasteners, service conduits and working lights. No collision or gamma role.
+def lighting(replay):
+    """Illuminate the actual work areas. No props, emissive meshes or model edits."""
     g.parent = "/"
-    for x, y, length, width in [
-        (0, 0, 11.8, 7.8),
-        (12.0, 0.5, 4.8, 5.8),
-        (11.0, 7.5, 6.8, 4.8),
-        (19.5, 7.5, 4.8, 4.8),
-        (7.8, -1.5, 3.5, 1.8),
-        (11.2, 4.25, 1.82, 1.5),
-        (15.8, 8.0, 2.5, 1.8),
-    ]:
-        g.box((x, y, 3.045), (length + 0.21, width + 0.21, 0.11), "cast")
-        for i in range(1, int(length / 1.45) + 1):
-            g.box((x - length / 2 + i * 1.4, y, 0.0004), (0.007, width, 0.0008), "zinc", 0)
-        for j in range(1, int(width / 1.45) + 1):
-            g.box((x, y - width / 2 + j * 1.4, 0.0004), (length, 0.007, 0.0008), "zinc", 0)
-        for sign in [-1, 1]:
-            z = 2.64
-            g.rod(
-                (x - length / 2, y + sign * (width / 2 - 0.16), z),
-                (x + length / 2, y + sign * (width / 2 - 0.16), z),
-                0.064,
-                "steel",
-            )
-        for dx in [-0.26, 0.26] if length > 4 else [0]:
-            u = x + length * dx
-            for dy in [-0.24, 0.24] if width > 3 else [0]:
-                v = y + width * dy
-                g.box((u, v, 2.95), (1.30, 0.285, 0.065), "black")
-                g.box((u, v, 2.904), (1.24, 0.234, 0.045), "lamp")
-                g.light((u, v, 2.856), "AREA", (0.86, 0.92, 1.0), 74, (1.15, 0.29))
-    for x, y, d in [(1.98, 0.94, 0.93), (13.75, 0.8, 1.04), (20.2, 7.95, 0.85)]:
-        g.light((x - 1.12, y - 0.72, 2.50), "AREA", (1, 0.89, 0.74), 86, (1.12, 0.64), (x, y, d))
+    path = replay.position(BASE)
+    xy = np.unique(np.round(path[:, :2] / 4), axis=0) * 4
+    if SURVEY in replay.names:
+        survey = replay.position(SURVEY)[:, :2]
+        if np.linalg.norm(np.ptp(survey, axis=0)) > 0.1:
+            cells = np.unique(np.round(survey / 4), axis=0) * 4
+            unlit = np.linalg.norm(cells[:, None] - xy[None], axis=-1).min(axis=1) > 5.7
+            xy = np.vstack([xy, cells[unlit]])
+    for i, (x, y) in enumerate(xy):
         g.light(
-            (x + 0.27, y + 1.42, 2.19), "AREA", (0.63, 0.85, 1), 69, (1.26, 0.69), (x - 0.16, y, d)
+            (x + 0.4, y + 0.35, 2.68),
+            "AREA",
+            (0.96, 0.975, 1) if i % 3 else (1, 0.91, 0.78),
+            280,
+            (1.6, 0.44),
         )
-    for wall, y0, y1 in [(14.39, -2.33, 3.3), (5.87, -0.31, 3.71), (21.87, 5.25, 9.77)]:
-        for h, r in [(2.15, 0.082), (2.36, 0.052), (2.50, 0.032)]:
-            g.rod((wall - 0.13, y0, h), (wall - 0.13, y1, h), r, "silver")
-            for y in np.arange(y0 + 0.25, y1, 0.89):
-                g.cyl((wall - 0.13, y, h), g.Y, r + 0.008, 0.044, "gunmetal")
-        for v in (y0 + 0.9, y1 - 0.6):
-            g.rod((wall - 0.14, v, 0.04), (wall - 0.14, v, 2.61), 0.085, "worn")
-            for h in (0.23, 1.2, 1.79, 2.05):
-                g.cyl((wall - 0.14, v, h), g.Z, 0.105, 0.054, "steel")
-            g.cyl((wall - 0.18, v, 0.86), g.X, 0.06, 0.20, "green")
-            g.ring((wall - 0.31, v, 0.86), g.X, 0.14, 0.014, "wheel")
-            for a in range(3):
-                g.rod(
-                    (wall - 0.31, v, 0.86),
-                    (
-                        wall - 0.31,
-                        v + 0.14 * sin(a * 2 * pi / 3),
-                        0.86 + 0.14 * np.cos(a * 2 * pi / 3),
-                    ),
-                    0.01,
-                    "wheel",
-                )
-    details()
-    for x, y in ((2.35, 0.94), (14.39, 0.80), (20.65, 7.95)):
-        for b in (-1, 1):
-            for k in range(7):
-                g.box((x - 1.1 + 0.24 * k, y + b * 0.75, 0.0018), (0.19, 0.035, 0.003), "amber", 0)
-    for y in (0.94, 1.246):
-        for s in (-1, 1):
-            for h in (0.425, 0.608):
-                for dy in (-0.09, 0.09):
-                    g.cyl((2.35 + s * 0.154, y + dy, h), g.X, 0.007, 0.009, "silver", 6)
-        g.box((2.196, y, 0.521), (0.005, 0.153, 0.065), "chalk", 0.001)
-        g.label("A1" if y == 0.94 else "A2", (2.192, y, 0.521), 0.071, -g.X)
-    g.parent = SLIDE
-    for x in (-0.125, 0.125):
-        for y in (-0.26, 0.26):
-            g.cyl((x, y, 0.0094), g.Z, 0.007, 0.003, "gunmetal", 8)
-    g.box((0, 0, 0.0098), (0.119, 0.255, 0.0015), "gunmetal")
-    for j in range(-3, 4):
-        g.box((0, j * 0.034, 0.0108), (0.102, 0.014, 0.001), "amber", 0, g.rot(-0.21, "Z"))
-    for name in (PAD, "/World/CartridgeB"):
-        g.parent = name
-        for x in (-0.071, 0.071):
-            for y in (-0.055, 0.055):
-                g.cyl((x, y, -0.052), g.Z, 0.0055, 0.003, "silver", 8)
-        g.cyl((0, 0, -0.058), g.Z, 0.044, 0.013, "steel", 32)
-    g.parent = BASE
-    for x in (-0.426, 0.426):
-        for y in (-0.349, 0.349):
-            g.cyl((x, y, 0.281), g.Z, 0.011, 0.006, "steel", 6)
-    for s in (-1, 1):
-        g.box((0, s * 0.398, 0.141), (0.335, 0.003, 0.042), "gunmetal")
-        g.label("RI   /   SURFACE", (0, s * 0.401, 0.141), 0.038, s * g.Y, "chalk")
-        for x in (-0.222, 0.222):
-            for h in (0.037, 0.215):
-                g.cyl((x, s * 0.398, h), g.Y, 0.009, 0.006, "silver", 6)
-        for y in (-0.29, 0.29):
-            g.box((s * 0.466, y, 0.21), (0.008, 0.13, 0.039), "black")
-            g.box((s * 0.472, y, 0.21), (0.004, 0.105, 0.02), "red" if s < 0 else "strip")
-    g.parent = SCREEN
-    for y in (-0.193, 0.193):
-        for h in (0.22, 0.875):
-            g.cyl((-0.004, y, h), g.X, 0.006, 0.003, "silver", 8)
-    for y in (-0.21, 0.21):
-        for x in (-0.14, 0.14):
-            g.cyl((x, y, 0.004), g.Z, 0.004, 0.003, "steel", 8)
 
 
 class Replay:
@@ -340,10 +212,28 @@ class Replay:
         self.names = a["paths"].tolist()
         self.surface = a["surface"]
         self.ticks = a["ticks"]
+        self.frames = a.get("frames")
+        if self.frames is not None:
+            self.views = a["views"]
+            if len(self.frames) != len(self.track) or self.views.shape != (len(self.frames), 18):
+                raise ValueError("pose/camera timeline mismatch")
         self.events = {}
         for step, name in json.loads(a["events"].item()):
             self.events.setdefault(name, []).append(step / 60)
         self.end = (len(self.track) - 1) / 30
+
+    def recorded(self, camera, i, paint_faces):
+        if self.frames is None or not 0 <= i < len(self.frames):
+            raise IndexError(i)
+        for name, matrix in zip(self.names, self.track[i], strict=True):
+            g.ROOTS[name].matrix_world = Matrix(matrix)
+        view = self.views[i]
+        camera.matrix_world = Matrix(view[:16].reshape(4, 4).T)
+        camera.data.lens, camera.data.sensor_width = view[16:]
+        at = np.searchsorted(self.ticks, self.frames[i], side="right") - 1
+        if at < 0:
+            raise ValueError("camera frame precedes first surface")
+        paint_faces(self.surface[at], self.surface[0])
 
     def before(self, t):
         return min(len(self.track) - 1, max(0, int(t * 30)))
@@ -355,19 +245,7 @@ class Replay:
         i = self.before(time)
         mix = max(0, min(1, time * 30 - i))
         j = min(len(self.track) - 1, i + 1)
-        if not hasattr(self, "visible"):
-            self.visible = {}
-            for name in self.names:
-                self.visible[name] = None
         for owner, start, end in zip(self.names, self.track[i], self.track[j], strict=True):
-            # The survey rover parks in room three, outside the work shots.
-            show = view == "survey" or not owner.startswith("/World/MeasurementRobot/")
-            if self.visible[owner] != show:
-                for obj in g.ROOTS[owner].children:
-                    obj.hide_render = not show
-                self.visible[owner] = show
-            if not show:
-                continue
             g.ROOTS[owner].matrix_world = Matrix(start).lerp(Matrix(end), mix)
         row = np.searchsorted(self.ticks, time * 60, side="right") - 1
         paint_faces(self.surface[max(0, row)], self.surface[0])
@@ -483,6 +361,8 @@ def main():
     parser.add_argument("--samples", type=int, default=6)
     parser.add_argument("--output", type=Path, default=Path("film"))
     parser.add_argument("--inspect", nargs="+", help="Simulation second and view, e.g. 20.4/bay")
+    parser.add_argument("--frames", type=Path, help="Recorded sample indices, one per output frame")
+    parser.add_argument("--jpeg", action="store_true")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
@@ -500,21 +380,34 @@ def main():
     g.material("lead", (0.29, 0.34, 0.365), 0.55, 0.39)
     with np.load(args.scene, allow_pickle=False) as assets:
         paint_faces = build(assets, replay.names)
-    dressing()
+    scene.world.color = (0.32, 0.345, 0.38)
+    lighting(replay)
     g.flush()
     camera = bpy.data.objects.new("Inspection", bpy.data.cameras.new("Inspection"))
     scene.collection.objects.link(camera)
     scene.camera = camera
     camera.data.clip_start = 0.016
     args.output.mkdir(exist_ok=True, parents=True)
-    if args.inspect:
+    ext = "png"
+    if args.jpeg:
+        scene.render.image_settings.file_format = "JPEG"
+        scene.render.image_settings.quality = 97
+        ext = "jpg"
+    if args.frames:
+        frames = np.loadtxt(args.frames, dtype=np.int64, ndmin=1)
+    elif replay.frames is not None:
+        frames = range(len(replay.frames))
+    elif args.inspect:
         frames = [(float(t), view) for item in args.inspect for t, view in [item.split("/")]]
     else:
         frames = timeline(replay)
     for frame in range(args.start, args.end or len(frames)):
-        t, view = frames[frame]
-        replay.shot(camera, t, view, paint_faces)
-        scene.render.filepath = str((args.output / f"{frame:04d}.png").resolve())
+        if replay.frames is not None or args.frames:
+            replay.recorded(camera, frames[frame], paint_faces)
+        else:
+            t, view = frames[frame]
+            replay.shot(camera, t, view, paint_faces)
+        scene.render.filepath = str((args.output / f"{frame:04d}.{ext}").resolve())
         bpy.ops.render.render(write_still=True)
 
 

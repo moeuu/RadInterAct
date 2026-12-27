@@ -30,7 +30,7 @@ from radcounter.isaac.planning.loaded_motion import (
 from radcounter.core.experiments import EvidenceClass
 
 from .arm_kinematics import arm_fraction, arm_steps, constrained_urdf
-from .disposal import apply_disposal_state, disposal_configuration
+from .disposal import apply_disposal_state, contains_released_payload, disposal_configuration
 from .dry_contact_tool import (
     PAD_CONTACT_APPROACH_SPEED_M_S,
     PAD_FACE_OFFSET_M,
@@ -44,6 +44,14 @@ from .dry_contact_tool import (
     bind_compliant_pad,
     pad_collision,
     pad_depth_offset_m,
+)
+from .handling import (
+    KeyContact,
+    enable_contact_reporting,
+    engagement,
+    path_id,
+    quiet_and_upright,
+    supported_by,
 )
 from .mecanum import (
     ROLLER_COUNT,
@@ -133,7 +141,7 @@ class RealRobotAssetConfig:
     include_validation_facility: bool = True
     countermeasure_spawn_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     measurement_spawn_m: tuple[float, float, float] = (-4.10, -2.50, 0.0)
-    lightweight_screen: bool = False
+    lightweight_screen: bool = True
     portable_cargo: bool = False
 
     @property
@@ -1541,15 +1549,13 @@ def _author_staging_lead_shield(
     shield.AddTranslateOp().Set(Gf.Vec3d(*layout.secondary_shield_position_m))
     prim = shield.GetPrim()
     prim.SetDisplayName("Staged lead service shield 02")
-    _custom_attribute(prim, "rad:shield:thicknessM", Sdf.ValueTypeNames.Double, 0.05)
-    _author_panel_supports(stage, path)
+    from .payloads import FOIL_M, screen_parts, set_inertia
+    _custom_attribute(prim, "rad:shield:thicknessM", Sdf.ValueTypeNames.Double, FOIL_M)
     UsdPhysics.RigidBodyAPI.Apply(prim).CreateRigidBodyEnabledAttr(True)
-    mass = UsdPhysics.MassAPI.Apply(prim)
-    mass.CreateMassAttr(2.2)
-    # The service panel is explicitly ballasted at its wheeled base.  Without
-    # the authored low centre of mass, PhysX derives it mostly from the tall
-    # plate volume and the panel can topple after a correct gripper release.
-    mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.10))
+    enable_contact_reporting(prim)
+    parts = screen_parts(grasp_offset_m)
+    mass = set_inertia(UsdPhysics.MassAPI.Apply(prim), parts)
+    _custom_attribute(prim, "rad:manipulation:payloadKg", Sdf.ValueTypeNames.Double, mass)
     for name, value_type, value in (
         ("rad:role", Sdf.ValueTypeNames.String, "shield"),
         ("rad:material:id", Sdf.ValueTypeNames.String, "lead"),
@@ -1569,41 +1575,58 @@ def _author_staging_lead_shield(
         ("rad:facility:roomId", Sdf.ValueTypeNames.String, "shield_staging_room"),
     ):
         _custom_attribute(prim, name, value_type, value)
-    _cube(
-        stage,
-        path + "/Base",
-        translate=(0.0, 0.0, 0.035),
-        half_scale=(0.18, 0.30, 0.035),
-        color=(0.11, 0.12, 0.13),
-    )
-    plate = _cube(
-        stage,
-        path + "/Plate",
-        translate=(0.0, 0.0, 0.55),
-        half_scale=(0.025, 0.22, 0.35),
-        color=(0.20, 0.22, 0.24),
-    )
-    _custom_attribute(plate, "rad:material:id", Sdf.ValueTypeNames.String, "lead")
-    _custom_attribute(plate, "rad:material:mode", Sdf.ValueTypeNames.String, "solid")
-    handle_inner_x = -0.025
-    handle_outer_x = grasp_offset_m[0] - 0.04
-    _cube(
-        stage,
-        path + "/Handle",
-        translate=(
-            0.5 * (handle_inner_x + handle_outer_x),
-            grasp_offset_m[1],
-            grasp_offset_m[2],
-        ),
-        half_scale=(
-            0.5 * abs(handle_inner_x - handle_outer_x),
-            0.015,
-            0.018,
-        ),
-        color=(0.92, 0.56, 0.08),
-    )
+    _author_box_parts(stage, path, parts)
     grasp = UsdGeom.Xform.Define(stage, path + "/ShieldGraspFrame")
     grasp.AddTranslateOp().Set(Gf.Vec3d(*grasp_offset_m))
+
+
+def preview_looks(stage, root):
+    from pxr import Gf, Sdf, UsdShade
+
+    if not stage.GetPrimAtPath(root + "/Looks"):
+        return
+    for name, rgb, metal in [
+        ("backtire_m", (0.034, 0.037, 0.043), 0.0),
+        ("Iron", (0.21, 0.22, 0.23), 0.7),
+        ("Gold", (0.65, 0.36, 0.083), 0.7),
+        ("logo_NVIDIA", (0.17, 0.19, 0.21), 0.0),
+    ]:
+        path = root + "/Looks/" + name
+        prim = stage.GetPrimAtPath(path)
+        if not prim:
+            continue
+        missing = False
+        for child in prim.GetChildren():
+            for attr in child.GetAttributes():
+                if attr.GetTypeName() == Sdf.ValueTypeNames.Asset:
+                    entry = attr.Get()
+                    if (
+                        entry
+                        and str(entry.path).endswith((".png", "Gold.mdl", "Iron.mdl"))
+                        and not entry.resolvedPath
+                    ):
+                        missing = True
+        if not missing:
+            continue
+        # The two wheel visuals instance this material layer separately.
+        # Only their visual nodes are expanded, never the wheel colliders.
+        visual = stage.GetPrimAtPath(root)
+        if visual.IsInstance():
+            visual.SetInstanceable(False)
+            prim = stage.GetPrimAtPath(path)
+        for child in list(prim.GetChildren()):
+            child.SetActive(False)
+        for attr in prim.GetAttributes():
+            if attr.GetName().startswith("outputs:mdl:"):
+                attr.SetConnections([])
+        shader = UsdShade.Shader.Define(stage, path + "/LocalPreview")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.68)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(metal)
+        UsdShade.Material(prim).CreateSurfaceOutput().ConnectToSource(
+            shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        )
 
 
 def add_real_robot_references(
@@ -1639,6 +1662,15 @@ def add_real_robot_references(
         xform.GetPrim().GetReferences().AddReference(manifest[key])
         if any(spawn):
             xform.AddTranslateOp(opSuffix="launchSite").Set(Gf.Vec3d(*spawn))
+    if include_measurement:
+        for suffix in ("", "/wheel_left/visual", "/wheel_right/visual"):
+            preview_looks(stage, cfg.measurement_root + suffix)
+    for side in ("left", "right"):
+        finger = stage.GetPrimAtPath(
+            cfg.panda_hand_path.rsplit("/", 1)[0] + "/panda_" + side + "finger"
+        )
+        if finger:
+            enable_contact_reporting(finger)
     return manifest
 
 
@@ -1982,6 +2014,7 @@ def author_intervention_environment(
     shield.AddTranslateOp().Set(Gf.Vec3d(*cfg.shield_initial_position_m))
     shield_prim = shield.GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(shield_prim).CreateRigidBodyEnabledAttr(True)
+    enable_contact_reporting(shield_prim)
     mass = UsdPhysics.MassAPI.Apply(shield_prim)
     if cfg.lightweight_screen:
         from .payloads import FOIL_M, screen_parts, set_inertia
@@ -1991,9 +2024,12 @@ def author_intervention_environment(
         shield_prim.SetDisplayName("Framed lead sheet")
         thickness = FOIL_M
     else:
-        mass.CreateMassAttr(2.2)
-        mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.10))
-        thickness = 0.05
+        from .payloads import DENSITY_KG_M3
+        thickness = .05
+        mass.CreateMassAttr(DENSITY_KG_M3["lead"] * thickness * .44 * .70)
+        mass.CreateCenterOfMassAttr(Gf.Vec3f(0.,0.,.55))
+    _custom_attribute(shield_prim, "rad:manipulation:payloadKg", Sdf.ValueTypeNames.Double,
+                      float(mass.GetMassAttr().Get()))
     _custom_attribute(shield_prim, "rad:shield:thicknessM", Sdf.ValueTypeNames.Double, thickness)
     for name, value_type, value in (
         ("rad:role", Sdf.ValueTypeNames.String, "shield"),
@@ -2105,6 +2141,7 @@ def author_intervention_environment(
             # props are augmented when present and simply remain unavailable
             # as actions when absent.
             continue
+        enable_contact_reporting(object_prim)
         mass = UsdPhysics.MassAPI.Apply(object_prim)
         if cfg.portable_cargo:
             sample = object_path == "/World/HiddenContaminatedDrum"
@@ -2253,7 +2290,9 @@ class RidgebackFrankaController:
         self._arm_peak_speed = np.zeros_like(arm)
         self._grasp_joint_path = self.config.panda_hand_path + "/RadCounterShieldGraspJoint"
         self._handle_collision_enabled = True
-        self._grasp_collision_state: dict[str, bool] = {}
+        self.last_grip = {}
+        self.last_settlement = {}
+        self._key_contact = None
         self._grasped_object_path: str | None = None
         self.last_base_positions = self.base_pose()
         self.last_base_target = self.last_base_positions.copy()
@@ -2727,6 +2766,18 @@ class RidgebackFrankaController:
             raise ValueError("loaded motion requires a measured supporting floor")
         return max(heights)
 
+    def _grasp_intact(self, object_path: str) -> bool:
+        """Do not infer retention from a previous successful closure."""
+        if self._grasped_object_path != object_path:
+            return False
+        joint = self.stage.GetPrimAtPath(self._grasp_joint_path)
+        if joint and joint.GetAttribute("physics:jointEnabled").Get() is not False:
+            targets = joint.GetRelationship("physics:body1").GetTargets()
+            if [str(t) for t in targets] == [object_path]:
+                return True
+        self._grasped_object_path = None
+        return False
+
     def _navigate_loaded_route(
         self,
         route: Sequence[Sequence[float]],
@@ -2832,6 +2883,8 @@ class RidgebackFrankaController:
                     math.remainder(float(pose[2]) - corridor_yaw, math.tau)
                 ) > limits.fixed_yaw_rad:
                     return "chassis yaw left the checked fixed-heading corridor"
+                if not self._grasp_intact(object_path):
+                    return "payload grip lost"
                 position, upright, relative = pose_state()
                 arm = self._arm_positions()
                 if not (
@@ -2871,11 +2924,13 @@ class RidgebackFrankaController:
                 self._transition("failed")
                 reason = self.last_base_failure_reason or "motion failed"
                 position = tuple(round(float(value), 3) for value in self.last_base_positions)
+                held = self._grasp_intact(object_path)
+                status = "payload retained" if held else "payload lost"
                 return ArticulatedTaskReport(
                     "failed", False, total_steps + self.last_base_motion_steps,
-                    f"{leg.mode}: {reason} at {position}, payload retained",
+                    f"{leg.mode}: {reason} at {position}, {status}",
                     object_path, tuple(row.mode for row in completed),
-                    loaded_legs=tuple(completed), payload_held=True,
+                    loaded_legs=tuple(completed), payload_held=held,
                 )
             total_steps += self.last_base_motion_steps
             completed.append(leg)
@@ -3539,10 +3594,57 @@ class RidgebackFrankaController:
         attribute = target.GetAttribute("rad:manipulation:graspFrame")
         return str(attribute.Get() or "") if attribute else ""
 
+    def _close_on_key(self, object_path):
+        handle = next((p for p in self.stage.GetPrimAtPath(object_path).GetChildren()
+                       if p.GetName() in ("Handle","ManipulatorHandle")), None)
+        if not handle or not handle.GetAttribute("physics:collisionEnabled").Get():
+            raise RuntimeError("missing collision-enabled service key")
+        frame = self._grasp_frame_name(self.stage.GetPrimAtPath(object_path))
+        key, _ = _world_pose(self.stage, object_path + "/" + frame)
+        miss = float(np.linalg.norm(self.end_effector_position() - key))
+        self.last_grip = dict(path=object_path, initial_miss_m=miss)
+        # Stop before closing: a side-loaded jaw can push the loose panel
+        # under the wrist and produce two contacts only after moving it.
+        if not math.isfinite(miss) or miss > .004:
+            raise RuntimeError(f"key outside 4 mm capture tolerance ({miss:.5f} m)")
+        self._key_contact = KeyContact(self.config.panda_hand_path, str(handle.GetPath()))
+        width = float(
+            handle.GetAttribute("size").Get() * handle.GetAttribute("xformOp:scale").Get()[1]
+        )
+        self.set_gripper(width / 2 - 0.001)
+        for _ in range(8):
+            self._step(None, 1)
+            self._key_contact.read()
+        aperture = float(
+            sum(self._positions()[self.indices[name]] for name in self.finger_joint_names)
+        )
+        self.last_grip = dict(
+            initial_miss_m=miss,
+            width_m=width,
+            aperture_m=aperture,
+            contact_n=list(self._key_contact.samples),
+            path=object_path,
+        )
+        return aperture
+
+    def _settled(self, path, *, floor_ids=(), steps=90, upright=True):
+        actor = path_id(path)
+        positions, orientations, contacts = [], [], []
+        for i in range(steps):
+            self._step(None, i)
+            if i >= steps - 13:
+                xyz, q = _world_pose(self.stage, path)
+                positions.append(xyz)
+                orientations.append(q)
+                contacts.append(supported_by(actor, floor_ids))
+        ok = quiet_and_upright(positions, orientations, contacts, upright=upright)
+        self.last_settlement = dict(supported_steps=sum(contacts), stable=ok, path=path)
+        return ok
+
     def _attach_object(self, object_path: str) -> float:
         """Latch a verified hand/object contact after visible finger closure."""
 
-        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
         target = self.stage.GetPrimAtPath(object_path)
         if not target or not target.IsValid():
@@ -3563,8 +3665,14 @@ class RidgebackFrankaController:
         hand_position = self.end_effector_position()
         grasp_position, _ = _world_pose(self.stage, grasp_path)
         distance = float(np.linalg.norm(hand_position - grasp_position))
-        if distance > 0.055:
-            raise RuntimeError(f"grasp frame is {distance:.3f} m from the gripper")
+        grip = self.last_grip
+        if (
+            grip.get("path") != object_path
+            or self._key_contact is None
+            or not engagement(grip["aperture_m"], grip["width_m"], distance, grip["contact_n"])
+        ):
+            raise RuntimeError("service key missed or insufficient bilateral contact")
+        self._key_contact = None
 
         hand = self.stage.GetPrimAtPath(self.config.panda_hand_path)
         cache = UsdGeom.XformCache()
@@ -3590,47 +3698,14 @@ class RidgebackFrankaController:
         )
         joint.CreateLocalRot1Attr().Set(Gf.Quatf(1.0))
 
-        self._grasp_collision_state.clear()
-        for descendant in Usd.PrimRange(target):
-            if descendant.GetName() not in {"Handle", "ManipulatorHandle"}:
-                continue
-            collision = descendant.GetAttribute("physics:collisionEnabled")
-            if collision and collision.HasAuthoredValueOpinion():
-                path = str(descendant.GetPath())
-                self._grasp_collision_state[path] = bool(collision.Get())
-                collision.Set(False)
         self._grasped_object_path = object_path
         self._step(None, 1)
         return distance
 
-    def _restore_grasp_collisions(self) -> None:
-        """Restore handle collisions after the open fingers have retracted."""
-
-        for path, enabled in self._grasp_collision_state.items():
-            collision = self.stage.GetPrimAtPath(path).GetAttribute("physics:collisionEnabled")
-            if collision:
-                collision.Set(enabled)
-        self._grasp_collision_state.clear()
-
-    def _release_object(self, *, restore_collisions: bool = True) -> None:
+    def _release_object(self) -> None:
         if self._grasped_object_path is None:
             raise RuntimeError("no object is grasped")
-        # A fixed joint can retain the last interpolation velocity on the
-        # payload even after the hand has reached its final target.  Clear
-        # that residual motion before detaching so a tall service shield is
-        # released from rest instead of receiving a repeatable tipping
-        # impulse.  Gravity and contacts remain active after the joint is
-        # removed; this is not a pose teleport or a kinematic placement.
-        target = self.stage.GetPrimAtPath(self._grasped_object_path)
-        from pxr import Gf
-
-        for attribute_name in ("physics:velocity", "physics:angularVelocity"):
-            attribute = target.GetAttribute(attribute_name)
-            if attribute:
-                attribute.Set(Gf.Vec3f(0.0))
         self.stage.RemovePrim(self._grasp_joint_path)
-        if restore_collisions:
-            self._restore_grasp_collisions()
         self._grasped_object_path = None
         self._step(None, 1)
 
@@ -3738,13 +3813,39 @@ class RidgebackFrankaController:
                     finger_aperture_open_m=open_aperture,
                     arm_joint_excursion_rad=self.arm_joint_excursion_rad,
                 )
-        # The authored service handle is 30 mm thick.  Command a 32 mm total
-        # aperture so the physical fingers establish contact without trying to
-        # crush the handle into an 8 mm gap and launching the rigid payload.
-        closed_aperture = self.set_gripper(0.016)
-        phases.append("close_gripper")
+        # Recompute the open-jaw alignment against the settled mobile base.
+        # Correct the measured tip error, without moving the key or changing
+        # the acceptance thresholds. Do not chase a displaced load.
+        goal, _ = _world_pose(self.stage, grasp_path)
+        goal = goal.copy()
+        for _ in range(3):
+            key, _ = _world_pose(self.stage, grasp_path)
+            delta = key - self.end_effector_position()
+            if np.linalg.norm(delta) <= .004 or np.linalg.norm(delta) > .015:
+                break
+            phases.append("align_key")
+            goal += delta * min(.7,.004/np.linalg.norm(delta))
+            fine = self.move_hand(goal, interpolation_steps=30, settle_steps=36,
+                                  tolerance_m=.003, contact_precision=True)
+            total_steps += fine.steps
+            if not fine.steps:
+                break
+            self.hold(12)
+            total_steps += 12
         self._transition("grasping")
-        grasp_distance = self._attach_object(object_path)
+        try:
+            closed_aperture = self._close_on_key(object_path)
+            phases.append("close_gripper")
+            grasp_distance = self._attach_object(object_path)
+        except RuntimeError as error:
+            self.set_gripper(0.035)
+            self._transition("failed")
+            return ArticulatedTaskReport(
+                "failed", False, total_steps, str(error), object_path, tuple(phases),
+                finger_aperture_open_m=open_aperture,
+                finger_aperture_closed_m=self.last_grip.get("aperture_m", 0.0),
+                arm_joint_excursion_rad=self.arm_joint_excursion_rad,
+            )
         phases.append("attach_at_hand")
         pickup_base = np.asarray(pickup_base_position_m, dtype=np.float64)
         retract_xy = pickup_base[:2] - grasp_position[:2]
@@ -3817,7 +3918,7 @@ class RidgebackFrankaController:
                 finger_aperture_closed_m=closed_aperture,
                 arm_joint_excursion_rad=self.arm_joint_excursion_rad,
                 loaded_legs=carried.loaded_legs,
-                payload_held=True,
+                payload_held=carried.payload_held,
             )
         if target_root_position_m is None:
             destination_root = np.asarray(placement_base_position_m, dtype=np.float64).copy()
@@ -3873,14 +3974,16 @@ class RidgebackFrankaController:
         # the low release pose before opening the fingers.
         self.hold(30)
         phases.append("stabilize_before_release")
+        if not self._grasp_intact(object_path):
+            self._transition("failed")
+            return ArticulatedTaskReport(
+                "failed", False, total_steps, "payload lost before release",
+                object_path, tuple(phases), loaded_legs=carried.loaded_legs,
+            )
         release_position, release_orientation = _world_pose(self.stage, object_path)
-        self.set_gripper(0.035)
         self._transition("releasing")
-        # Keep the service-handle collision disabled for the few frames in
-        # which the open fingers retract. Re-enabling it while the gripper is
-        # still co-located with the handle can apply a separation impulse and
-        # topple an otherwise stable shield after an accurate placement.
-        self._release_object(restore_collisions=False)
+        self._release_object()
+        self.set_gripper(0.035)
         phases.extend(("open_gripper", "release", "retract_after_release", "settle"))
         clearance = self.move_hand(retreat[1]) if len(retreat) == 2 else None
         withdrawal = (
@@ -3889,13 +3992,12 @@ class RidgebackFrankaController:
         total_steps += withdrawal.steps
         if clearance is not None and clearance.success:
             total_steps += clearance.steps
-        self._restore_grasp_collisions()
-        self.hold(90)
+        settled = self._settled(object_path)
         if after_release is not None:
             after_release()
         final_position, final_orientation = _world_pose(self.stage, object_path)
         placement_error = float(np.linalg.norm(final_position - destination_root))
-        success = placement_error <= placement_settle_tolerance_m and withdrawal.success
+        success = settled and placement_error <= placement_settle_tolerance_m and withdrawal.success
         state = "complete" if success else "failed"
         self._transition(state)
         return ArticulatedTaskReport(
@@ -3906,6 +4008,7 @@ class RidgebackFrankaController:
             if success
             else "arm failed to withdraw after releasing the payload"
             if not withdrawal.success
+            else "payload unsupported, tilted or still moving" if not settled
             else (
                 "object did not settle at the commanded pose: "
                 f"error={placement_error:.4f} m, "
@@ -3933,40 +4036,23 @@ class RidgebackFrankaController:
     ) -> ArticulatedTaskReport:
         """Apply explicit radiological disposition after physical delivery."""
 
-        from pxr import UsdGeom
-
         target = self.stage.GetPrimAtPath(object_path)
         zone = self.stage.GetPrimAtPath(disposal_zone_path)
         try:
             disposition = disposal_configuration(self.stage, disposal_zone_path)
         except ValueError as error:
             return ArticulatedTaskReport("failed", False, 0, str(error), object_path)
-        cache = UsdGeom.BBoxCache(
-            0.0,
-            [UsdGeom.Tokens.default_, UsdGeom.Tokens.render],
-            useExtentsHint=True,
-        )
-        zone_range = cache.ComputeWorldBound(zone).ComputeAlignedRange()
-        object_range = cache.ComputeWorldBound(target).ComputeAlignedRange()
-        zone_lower = np.asarray(zone_range.GetMin(), dtype=np.float64)
-        zone_upper = np.asarray(zone_range.GetMax(), dtype=np.float64)
-        object_lower = np.asarray(object_range.GetMin(), dtype=np.float64)
-        object_upper = np.asarray(object_range.GetMax(), dtype=np.float64)
-        horizontal_margin_m = 0.03
-        contained_xy = bool(
-            np.all(object_lower[:2] >= zone_lower[:2] - horizontal_margin_m)
-            and np.all(object_upper[:2] <= zone_upper[:2] + horizontal_margin_m)
-        )
-        supported = bool(-0.08 <= object_lower[2] - zone_upper[2] <= 0.18)
-        if not contained_xy or not supported:
+        def contained():
+            return contains_released_payload(
+                self.stage, target, zone, held=self._grasped_object_path == object_path
+            )
+
+        if not contained() or not self._settled(object_path, steps=18) or not contained():
             return ArticulatedTaskReport(
                 "failed",
                 False,
                 0,
-                (
-                    "object is not contained by the disposal zone: "
-                    f"contained_xy={contained_xy}, supported={supported}"
-                ),
+                "payload must be released, supported and settled inside the disposal zone",
                 object_path,
             )
         try:
@@ -3987,54 +4073,6 @@ class RidgebackFrankaController:
             ("secure_disposal",),
             arm_joint_excursion_rad=self.arm_joint_excursion_rad,
         )
-
-    def _attach_shield(self) -> float:
-        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
-
-        hand_position = self.end_effector_position()
-        grasp_position, _ = _world_pose(self.stage, self.config.shield_grasp_path)
-        distance = float(np.linalg.norm(hand_position - grasp_position))
-        if distance > 0.055:
-            raise RuntimeError(f"shield grasp frame is {distance:.3f} m from the gripper")
-        hand = self.stage.GetPrimAtPath(self.config.panda_hand_path)
-        shield = self.stage.GetPrimAtPath(self.config.shield_path)
-        cache = UsdGeom.XformCache()
-        hand_world = cache.GetLocalToWorldTransform(hand)
-        shield_world = cache.GetLocalToWorldTransform(shield)
-        grasp_world = cache.GetLocalToWorldTransform(
-            self.stage.GetPrimAtPath(self.config.shield_grasp_path)
-        )
-        anchor_world = grasp_world.Transform(Gf.Vec3d())
-        hand_anchor = hand_world.GetInverse().Transform(anchor_world)
-        shield_anchor = shield_world.GetInverse().Transform(anchor_world)
-        hand_rotation = hand_world.ExtractRotationQuat()
-        shield_rotation = shield_world.ExtractRotationQuat()
-        local_rotation = hand_rotation.GetInverse() * shield_rotation
-        imaginary = local_rotation.GetImaginary()
-        joint = UsdPhysics.FixedJoint.Define(self.stage, self._grasp_joint_path)
-        joint.CreateBody0Rel().SetTargets([Sdf.Path(self.config.panda_hand_path)])
-        joint.CreateBody1Rel().SetTargets([Sdf.Path(self.config.shield_path)])
-        joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*hand_anchor))
-        joint.CreateLocalPos1Attr().Set(Gf.Vec3f(*shield_anchor))
-        joint.CreateLocalRot0Attr().Set(
-            Gf.Quatf(
-                float(local_rotation.GetReal()),
-                Gf.Vec3f(*map(float, imaginary)),
-            )
-        )
-        joint.CreateLocalRot1Attr().Set(Gf.Quatf(1.0))
-        handle = self.stage.GetPrimAtPath(self.config.shield_path + "/Handle")
-        collision = handle.GetAttribute("physics:collisionEnabled")
-        self._handle_collision_enabled = bool(collision.Get())
-        collision.Set(False)
-        self._step(None, 1)
-        return distance
-
-    def _release_shield(self) -> None:
-        self.stage.RemovePrim(self._grasp_joint_path)
-        handle = self.stage.GetPrimAtPath(self.config.shield_path + "/Handle")
-        handle.GetAttribute("physics:collisionEnabled").Set(self._handle_collision_enabled)
-        self._step(None, 1)
 
     def execute_shield_pick_and_place(
         self,
@@ -4084,11 +4122,28 @@ class RidgebackFrankaController:
             )
         # Match the 30 mm handle thickness before creating the verified fixed
         # joint; an 8 mm commanded gap causes a large PhysX separation impulse.
-        closed_aperture = self.set_gripper(0.016)
-        grasp_distance = self._attach_shield()
+        try:
+            closed_aperture = self._close_on_key(self.config.shield_path)
+            grasp_distance = self._attach_object(self.config.shield_path)
+        except RuntimeError as error:
+            self.set_gripper(0.035)
+            return ShieldMotionReport(
+                False,
+                str(error),
+                math.inf,
+                open_aperture,
+                self.last_grip.get("aperture_m", 0.0),
+                0.0,
+                math.inf,
+                tuple(initial),
+                tuple(initial),
+                (),
+                (),
+                (),
+            )
         lift_target = grasp_position + np.asarray((0.0, 0.0, 0.24))
         if not self.move_hand(lift_target).success:
-            self._release_shield()
+            self._release_object()
             return ShieldMotionReport(
                 False,
                 "lift",
@@ -4117,7 +4172,7 @@ class RidgebackFrankaController:
                 tolerance_m=0.025,
             )
             if not transport.success:
-                self._release_shield()
+                self._release_object()
                 final, _ = _world_pose(self.stage, self.config.shield_path)
                 return ShieldMotionReport(
                     False,
@@ -4139,7 +4194,7 @@ class RidgebackFrankaController:
             if not self.move_base(waypoint, keep_heading=True):
                 base_error = float(np.linalg.norm(self.last_base_positions - self.last_base_target))
                 base_errors.append(base_error)
-                self._release_shield()
+                self._release_object()
                 final, _ = _world_pose(self.stage, self.config.shield_path)
                 return ShieldMotionReport(
                     False,
@@ -4199,7 +4254,7 @@ class RidgebackFrankaController:
                 if not placement_motions[-1].success:
                     break
         if not all(motion.success for motion in placement_motions):
-            self._release_shield()
+            self._release_object()
             final, _ = _world_pose(self.stage, self.config.shield_path)
             return ShieldMotionReport(
                 False,
@@ -4215,15 +4270,16 @@ class RidgebackFrankaController:
                 tuple(motion.steps for motion in placement_motions),
                 tuple(motion.position_error_m for motion in placement_motions),
             )
+        self._release_object()
         self.set_gripper(0.035)
-        self._release_shield()
-        self.hold(90)
+        withdrawn = self.move_hand(preplace).success
+        stable = self._settled(self.config.shield_path)
         final, _ = _world_pose(self.stage, self.config.shield_path)
         placement_error = float(np.linalg.norm(final - destination_root))
-        self.move_hand(preplace)
+        ok = withdrawn and stable and placement_error <= 0.12
         return ShieldMotionReport(
-            placement_error <= 0.12,
-            None if placement_error <= 0.12 else "placement_settle",
+            ok,
+            None if ok else "placement_settle",
             grasp_distance,
             open_aperture,
             closed_aperture,

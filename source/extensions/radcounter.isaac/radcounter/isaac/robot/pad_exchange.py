@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from .dry_contact_tool import PAD_COLLIDER_RELATION, PAD_FACE_OFFSET_M
+from .payloads import BoxPart, set_inertia
 
+COVER = BoxPart("Cover", "steel", (0.0, 0.0, 0.0), (0.32, 0.605, 0.018))
 # The face is the local origin. The pad, backing and coupling lie behind it.
 HALF = np.array([0.095, 0.075, 0.077])
 CLEAR = np.array([0.140, 0.130])
@@ -71,6 +73,45 @@ class ExchangeStation:
         self.seated_ticks = 0
         self.events = []
 
+    @property
+    def closed(self):
+        return np.r_[self.center + [0.0, 0.153], RIM + 0.017]
+
+    def fixed_parts(self):
+        parts = []
+
+        def box(name, p, dims, color=STEEL):
+            parts.append((BoxPart(name, "steel", tuple(p), tuple(dims)), color))
+
+        x, y = self.center
+
+        for i, (u, v) in enumerate(self.slots):
+            box(f"Floor{i}", (u, v, FLOOR - 0.032), (0.304, 0.284, 0.064), BLUE)
+
+            for sign, suffix in ((1, "Plus"), (-1, "Minus")):
+                h = RIM - FLOOR
+                box(
+                    f"Side{i}" + suffix,
+                    (u + sign * 0.146, v, FLOOR + h / 2),
+                    (0.012, 0.284, h),
+                    BLUE,
+                )
+                box(
+                    f"End{i}" + suffix, (u, v + sign * 0.136, FLOOR + h / 2), (0.28, 0.012, h), BLUE
+                )
+            for j, s in enumerate((-1, 1)):
+                box(
+                    f"Stand{i}_{j}",
+                    (u + 0.089 * s, v, (FLOOR - 0.064) / 2),
+                    (0.044, 0.244, FLOOR - 0.064),
+                )
+        box("Cradle", (*self.clean, RIM - 0.015), (0.272, 0.235, 0.030))
+        box("Pedestal", (*self.clean, (RIM - 0.03) / 2), (0.11, 0.14, RIM - 0.03))
+        for j, cy in enumerate((y - 0.165, y + 0.471)):
+            box(f"Rail{j}", (x + 0.171, cy, RIM + 0.002), (0.679, 0.021, 0.046))
+
+        return parts
+
     def author(self, stage, cfg):
         """Build the station before physics starts. Keep the sprung wrist DOF."""
         from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdPhysics, UsdShade
@@ -94,7 +135,20 @@ class ExchangeStation:
         coupler = stage.GetPrimAtPath(self.mount)
         coupler.RemoveProperty(PAD_COLLIDER_RELATION)
         UsdPhysics.MassAPI(coupler).GetMassAttr().Set(0.10)
-        UsdGeom.Xform.Define(stage, self.path)
+        root = UsdGeom.Xform.Define(stage, self.path)
+        # Receiver coordinates are world coordinates, even below translated storage.
+        root.SetResetXformStack(True)
+        zone = stage.GetPrimAtPath("/World/DisposalZone")
+        if zone:
+            # Public destination for a prospective wipe, never read source truth.
+            for i, slot in enumerate(self.slots):
+                name = self.path + "/Bay" + str(i)
+                UsdGeom.Xform.Define(stage, name).AddTranslateOp().Set(
+                    Gf.Vec3d(*slot, FLOOR + 0.020)
+                )
+            zone.CreateAttribute("rad:disposal:wipeReceiver", Sdf.ValueTypeNames.String).Set(
+                self.path + "/Bay0"
+            )
 
         def block(path, p, dims, color, material=None):
             prim = _cube(stage, path, translate=p, half_scale=np.array(dims) * 0.5, color=color)
@@ -111,38 +165,16 @@ class ExchangeStation:
         def box(name, p, dims, color=STEEL):
             return block(self.path + "/" + name, p, dims, color, "steel")
 
-        x, y = self.center
         self.bases = []
-        for i, (u, v) in enumerate(self.slots):
-            bottom = box(f"Floor{i}", (u, v, FLOOR - 0.032), (0.304, 0.284, 0.064), BLUE)
-            self.bases.append(bottom.GetPath())
-            for sign, suffix in ((1, "Plus"), (-1, "Minus")):
-                h = RIM - FLOOR
-                box(
-                    f"Side{i}" + suffix,
-                    (u + sign * 0.146, v, FLOOR + h / 2),
-                    (0.012, 0.284, h),
-                    BLUE,
-                )
-                box(
-                    f"End{i}" + suffix, (u, v + sign * 0.136, FLOOR + h / 2), (0.28, 0.012, h), BLUE
-                )
-            for j, s in enumerate((-1, 1)):
-                box(
-                    f"Stand{i}_{j}",
-                    (u + 0.089 * s, v, (FLOOR - 0.064) / 2),
-                    (0.044, 0.244, FLOOR - 0.064),
-                )
-        box("Cradle", (*self.clean, RIM - 0.015), (0.272, 0.235, 0.030))
-        box("Pedestal", (*self.clean, (RIM - 0.03) / 2), (0.11, 0.14, RIM - 0.03))
-        for j, cy in enumerate((y - 0.165, y + 0.471)):
-            box(f"Rail{j}", (x + 0.171, cy, RIM + 0.002), (0.679, 0.021, 0.046))
-        self.closed = np.array([x, y + 0.153, RIM + 0.017])
+        for part, color in self.fixed_parts():
+            obj = box(part.name, part.center, part.size, color)
+            if part.name.startswith("Floor"):
+                self.bases.append(obj.GetPath())
         lid = UsdGeom.Xform.Define(stage, self.path + "/Slide")
         lid.AddTranslateOp().Set(Gf.Vec3d(*self.closed))
-        block(str(lid.GetPath()) + "/Cover", (0, 0, 0), (0.32, 0.605, 0.018), YELLOW, "steel")
+        block(str(lid.GetPath()) + "/Cover", COVER.center, COVER.size, YELLOW, COVER.material)
         UsdPhysics.RigidBodyAPI.Apply(lid.GetPrim())
-        UsdPhysics.MassAPI.Apply(lid.GetPrim()).CreateMassAttr(1.8)
+        set_inertia(UsdPhysics.MassAPI.Apply(lid.GetPrim()), (COVER,))
         slide = UsdPhysics.PrismaticJoint.Define(stage, self.path + "/Guide")
         slide.CreateBody1Rel().SetTargets([lid.GetPath()])
         slide.CreateLocalPos0Attr(Gf.Vec3f(*self.closed))
@@ -151,9 +183,9 @@ class ExchangeStation:
         slide.CreateUpperLimitAttr(STROKE)
         motor = UsdPhysics.DriveAPI.Apply(slide.GetPrim(), "linear")
         motor.CreateTypeAttr("force")
-        motor.CreateStiffnessAttr(1300.0)
-        motor.CreateDampingAttr(97.0)
-        motor.CreateMaxForceAttr(64.0)
+        motor.CreateStiffnessAttr(4800.0)
+        motor.CreateDampingAttr(720.0)
+        motor.CreateMaxForceAttr(220.0)
         self.target = motor.CreateTargetPositionAttr(0.0)
         self.joints = []
         for i, path in enumerate(self.pads):
@@ -199,6 +231,14 @@ class ExchangeStation:
                 stored.GetPrim().CreateAttribute(
                     "rad:" + key, getattr(Sdf.ValueTypeNames, kind)
                 ).Set(value)
+            # Allocate both emitters before the runtime creates source-specific streams.
+            retained = UsdGeom.Xform.Define(stage, path + "/RetainedActivity")
+            retained.AddTranslateOp().Set(Gf.Vec3d(0, 0, -0.02))
+            for attr in stored.GetPrim().GetAttributes():
+                if attr.GetName().startswith("rad:"):
+                    retained.GetPrim().CreateAttribute(attr.GetName(), attr.GetTypeName()).Set(
+                        attr.Get()
+                    )
             self.joints.append(path + "/Latch")
         self.lock(0)
 
@@ -234,6 +274,7 @@ class ExchangeStation:
         self.handler = handler
         handler.exchange = self
         self.rover = rover
+        rover.exchange = self
         self.phys = omni.physx.get_physx_simulation_interface()
         self.ids = [
             {
@@ -264,10 +305,15 @@ class ExchangeStation:
         for t in np.linspace(0.0, 1.0, 85):
             self.target.Set(start + (goal - start) * t * t * (3 - 2 * t))
             self.step()
-        for _ in range(60):
+        stable = 0
+        last = self.lid()
+        for _ in range(120):
             self.step()
-            if abs(self.lid() - goal) < 0.001:
+            now = self.lid()
+            stable = stable + 1 if abs(now - goal) < 0.001 and abs(now - last) < 0.0002 else 0
+            if stable >= 6:
                 return
+            last = now
         raise RuntimeError(f"Cover missed its stop: {self.lid()}")
 
     def move(self, xy, height, steps=70):
@@ -320,9 +366,28 @@ class ExchangeStation:
         ):
             raise ValueError("cartridge not settled in the open assigned bay")
 
+    def inventory(self):
+        """Two held and two stored amounts, in Bq, independent of the active tool."""
+        return np.array(
+            [
+                self.stage.GetPrimAtPath(path + "/" + state)
+                .GetAttribute("rad:source:activityBq")
+                .Get()
+                for state in ("RetainedActivity", "StoredActivity")
+                for path in self.pads
+            ],
+            dtype=float,
+        )
+
     def commit(self):
         self.seated_ticks = 0
         self.index += 1
+        if self.index < len(self.slots) and hasattr(self, "stage"):
+            zone = self.stage.GetPrimAtPath("/World/DisposalZone")
+            if zone:
+                zone.GetAttribute("rad:disposal:wipeReceiver").Set(
+                    self.path + "/Bay" + str(self.index)
+                )
 
     def store(self):
         if self.index >= len(self.pads):
@@ -374,6 +439,81 @@ class ExchangeStation:
         self.move(xy, RIM + 0.095, 60)
         self.move_cover(False)
         return amount
+
+    def visit(self, *, from_wall=False):
+        """Drive along the catalogued delivery route. No inventory edits in transit."""
+        x, y = self.center
+
+        def drive(points, reverse=False):
+            for u, v, yaw in points:
+                leg = self.rover.navigate_to(
+                    (u, v),
+                    yaw,
+                    keep_heading=reverse,
+                    tolerance_m=0.025 if yaw is not None else 0.075,
+                )
+                if leg.success:
+                    continue
+                actual = self.rover.base_pose()
+                if (
+                    reverse
+                    or yaw is None
+                    or "stalled" not in leg.message
+                    or np.linalg.norm(actual[:2] - [u, v]) > 0.06
+                    or abs(actual[2] - yaw) > 0.12
+                ):
+                    raise RuntimeError(leg.message)
+                # A wheel stall in the last few mm warrants one measured
+                # redock. No relaxed terminal tolerances or pose writes.
+                self.notify("redock")
+                back = (u - 0.18 * np.cos(yaw), v - 0.18 * np.sin(yaw), yaw)
+                drive([back, (u, v, yaw)], reverse=True)
+
+        if from_wall:
+            surface = self.rover.config.decon_workbench_center_m
+            # Back straight away from the surface before attempting any pivot.
+            drive([(surface[0] - 1.52, surface[1], None)], True)
+        if not self.rover.stow_arm().success:
+            raise RuntimeError("cannot stow for receiver transit")
+        if np.linalg.norm(self.rover.base_pose()[:2] - [x - 0.74, y]) < 0.03:
+            drive([(x - 0.74, y, 0.0)])
+            return
+        if x > 0 and self.rover.base_pose()[0] > 6:
+            drive(
+                [(12.05, -1.45, None), (9.90, -1.50, None), (5.45, -1.50, None), (3.2, -1.50, None)]
+            )
+        elif x < 0 and self.rover.base_pose()[0] > x:
+            drive(
+                [
+                    (x + 1.15, 0.25, None),
+                    (x - 1.68, 0.35, None),
+                    (x - 1.68, y, 0.0),
+                    (x - 0.74, y, 0.0),
+                ]
+            )
+            return
+        if x > 0:
+            # Make the final pivot west of the service drum. An approach from
+            # the south swings the folded wrist and cartridge into the drum.
+            drive([(x - 2.0, -1.5, None), (x - 2.0, y, 0.0), (x - 0.74, y, 0.0)])
+        else:
+            drive([(x - 0.74, y - 1.4, 0.0), (x - 0.74, y, 0.0)])
+
+    def deliver(self, *, from_wall):
+        self.notify("carry")
+        self.visit(from_wall=from_wall)
+        deposited = self.store()
+        if not self.rover.stow_arm().success:
+            raise RuntimeError("withdrawal failed after deposit")
+        return deposited
+
+    def ensure_loaded(self):
+        if not self.latched:
+            if self.index != 1:
+                raise RuntimeError("No clean cartridge available")
+            self.visit()
+            self.load_clean()
+        self.grip()
 
     def grip(self):
         opening = self.rover.set_gripper(0.020, steps=30)

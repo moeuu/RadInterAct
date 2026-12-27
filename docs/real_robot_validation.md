@@ -14,16 +14,16 @@ The full GUI validation performs these physical operations in one scene:
    and collision bounds are rebuilt from the live scene before each leg. Route
    planning excludes only the robot being commanded; the other articulated
    robot remains a collision obstacle and must be physically bypassed.
-2. Ridgeback drives with three planar articulation joints and folds Franka into
+2. Ridgeback drives on four powered mecanum hubs with passive rollers and folds Franka into
    a repeatable travel posture between manipulation tasks.
 3. Franka moves a decontamination pad through a Lula-IK raster. Activity changes
    only after live PhysX contact queries accept pad distance, normal, speed, and
-   dwell.
-4. Franka opens its fingers, approaches an authored grasp frame, closes its
-   fingers, attaches the verified payload to `panda_hand`, lifts, carries,
-   places, releases, and checks physical settling. The closed aperture matches
-   the authored 30 mm service-handle thickness, preventing an artificial
-   interpenetration impulse before the grasp constraint is created. The handle
+   dwell. The loaded cartridge remains a source through travel and release.
+   A successful deposit requires sustained floor contact inside the assigned
+   bay. The robot grips the spare for a second pass.
+4. Both fingers must load the service handle before the latch engages at
+   the measured pose. The robot checks retention during the drive. After
+   release it checks support, motion and orientation. The handle
    projects 240 mm from the plate to preserve wrist clearance during the
    vertical approach while remaining part of the same rigid shield assembly.
 5. The same sequence places and corrects a 2.2 kg lead cassette, relocates and

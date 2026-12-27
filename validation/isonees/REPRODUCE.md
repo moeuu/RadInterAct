@@ -8,12 +8,13 @@ Isaac Sim assets, Geant4 data, original run archives and movies are external.
 ## What is compared
 
 The same irregular surface triangles supply the contact and emission sites.
-Until handoff, removed activity travels with the pad. For this study the
-projected emitter must enter the 178.4 mm square gate within 1.2 m above
-the case center. This is the prescribed ideal handoff in the archived
-protocol. Use the [physical exchange example](../../examples/pad_exchange)
-for separate rigid cartridges, a driven cover and contact-confirmed storage.
-The two runs have different case geometry and measurement files.
+Activity travels on one of two physical cartridges. A transfer is
+credited only after the released cartridge rests on the bottom of its
+assigned bay. Both positions come from the recorded rigid bodies.
+The same [exchange station](../../examples/pad_exchange) handles both
+wipes and the spare. The steel lid has a prismatic joint. Its dimensions
+determine its mass, inertia and shielding. An interrupted delivery keeps
+the source on its physical cartridge.
 
 The transport calculation
 uses the pose of the frame, handle and lead sheet after release.
@@ -55,11 +56,44 @@ mkdir -p "$PWD/outputs"
 mkdir "$out" "$out/missions"
 export PYTHONPATH="$PWD:$PWD/source/extensions/radcounter.isaac:$PWD/build/native/python:$study${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-for n in 10 12; do
+for n in 1 10 12; do
   g++ -O3 -DRADINTERACT_PROBES="$n" $(geant4-config --cflags) \
     "$study/last_flight.cpp" -o "$out/flight$n" $(geant4-config --libs)
 done
 ```
+
+## Commissioning
+
+Use a separate folder. These cases do not add to the 36 evaluation runs.
+Use a visible X11 display on the Isaac workstation for the GUI checks.
+Record the viewport before starting each command. For a batch, keep each
+set of three executions on the same host. Optical pose checks and
+transport scoring use the physics clock, independent of the recording.
+
+```bash
+pre="$out/commissioning"
+mkdir -p "$pre"
+for case in nominal open one_jaw offset drop tip blocked; do
+  "$ISAAC" -B "$study/handling_checks.py" "$case" --asset-root "$ASSET_ROOT" \
+    --output "$pre/$case.json"
+done
+for site in A F B C; do
+  "$ISAAC" -B "$study/multisite_mission.py" "$site" 6037 nominal \
+    "$pre/${site}nominal.npz" --asset-root "$ASSET_ROOT" --pilot --gui
+  n=10
+  if [[ "$site" == F ]]; then n=12; fi
+  .venv/bin/python "$study/multisite_state.py" "$pre/${site}nominal.npz"
+  .venv/bin/python "$study/multisite_reference.py" "$pre" "$out/flight$n" \
+    "$site" 6037 --pilot --jobs 4
+done
+```
+
+The pilot uses a separate deposition seed, the commissioning layout,
+4,096 requested histories per source and a single Geant4 batch. Use the
+full eight batches for the evaluation. A static comparison uses the
+midpoint geometry and checks the motion of the screen corners over each
+20-second window. The carried source uses all 21 recorded poses. Each
+stored point is scored at its own position.
 
 ## Matched missions and reference calculation
 
@@ -92,6 +126,41 @@ one pair, then pass the pair ID, for example `A_6353`, after the output
 directory to `multisite_analysis.py`. This prints a partial result. The
 paper metrics require the full set.
 
+## Sampling check for small shielding changes
+
+At fixed inventory, replay the parked screen and both measured placements
+with matched primary draws. Each of eight batches uses 524,288 primaries
+per pose. The active source positions and solids come from each snapshot.
+
+```bash
+.venv/bin/python "$study/multisite_shared_photons.py" "$out" "$out/flight10" "$out/flight12" --jobs 4
+```
+
+In `shared_photons.csv`, group by site, seed, probe and batch seed.
+Subtract the parked rate from each placed rate before averaging over batches.
+
+## Precision check at the pipe gallery monitor
+
+Run the endpoint comparison at P for each completed pipe-gallery mission.
+The native calculation uses 16 streams with eight times the requested
+histories. Geant4 uses 16 batches and one probe at the same coordinates.
+Each batch uses 4,096 primaries per treated triangle before wiping and
+2,048 after the second delivery, 1,024 per other triangle and 3,145,728
+per seated cartridge. Keep shared starting states paired within batches.
+
+```bash
+.venv/bin/python "$study/gallery_monitor.py" "$out" --native
+.venv/bin/python "$study/gallery_monitor.py" "$out" --flight1 "$out/flight1" --jobs 4
+.venv/bin/python "$study/gallery_monitor.py" "$out" --summary
+```
+
+If the executions used several hosts, run `--native --seed SEED` for each
+B condition on its original host, then collect the three
+`gallery_native_SEED.npz` files and use `--merge-native` before `--summary`.
+This keeps the comparison to the live stream on the same machine.
+For the separate probe-position check, add `--displaced "$out/flight1"` as
+a separate invocation before the summary. It scores P at ±38 mm along y.
+
 ## Reading the results
 
 - `executions.csv` includes stops, activity balance and pose checks.
@@ -114,6 +183,21 @@ paper metrics require the full set.
 
 The [study layouts](multisite_layout.py), [state checks](multisite_state.py),
 [transport analysis](multisite_analysis.py) and [figure inputs](multisite_figures.py)
-use the same site and seed identifiers. `multisite_mission.py --movie`
-is optional for an F baseline on an isolated X11 display. A filmed repeat
-does not add an independent trial.
+use the same site and seed identifiers.
+
+For the public movie, add `--gui --record-scene "$out/replay"` to the same
+F 6701 nominal command. Use a separate recording directory for any other
+trial. The [renderer](../../examples/pad_exchange/README.md#replay-a-gui-recording)
+uses that directory. Generate the shot selection, English captions and
+survey table with the following command.
+
+```bash
+.venv/bin/python examples/pad_exchange/highlights.py "$out/missions/F_6701_nominal.npz" "$out/replay"
+```
+
+Pass `--frames "$out/replay/selection.txt"` to the Blender script and encode
+the selected frames at 30 fps. The [CSV](../../docs/media/surveys.csv)
+contains live window means and simulated counts for R, W and P.
+The spatial control in `rates.csv` assigns the activity of both stored
+cartridges to the first measured position at the final survey. It preserves
+the total activity and geometry and applies dead time to each sum separately.

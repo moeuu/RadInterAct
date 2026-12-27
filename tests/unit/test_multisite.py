@@ -6,7 +6,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "validation/isonees"))
+import radcounter
+
+root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root / "validation/isonees"))
+extension = str(root / "source/extensions/radcounter.isaac/radcounter")
+if extension not in radcounter.__path__:
+    radcounter.__path__.append(extension)
 from multisite_layout import MONITORS, PILOT, SEEDS, layout, rotation  # noqa: E402
 from multisite_state import contact_check, point_in_footprint, screen_error  # noqa: E402
 
@@ -15,7 +21,7 @@ def test_monitor_coordinates_precede_execution():
     assert len({PILOT, *sum(SEEDS.values(), ())}) == 13
     for code in SEEDS:
         site = layout(code)
-        w = np.array(site.receiver)
+        w = np.r_[site.receiver[:2], .425]
         probes = site.xyz
         assert probes.shape == (len(site.monitors), 3)
         delta = probes[:, None] - probes[None, :]
@@ -200,3 +206,45 @@ def test_pairing_compares_all_samples_before_the_intervention():
     assert compare_pair(trial, other, 1)
     other["readings"][20, 1] = 2
     assert not compare_pair(trial, other, 1)
+
+
+def test_sight_line_avoids_wall_without_altering_target():
+    from service_view import clear_offset
+    eye = np.array([1., 2., 1.])
+    target = np.zeros(3)
+    box = np.array([[[.25,.25,-1],[3.,3.,2.]]])
+    np.testing.assert_array_equal(clear_offset(target,eye,box),[-1.,2.,1.])
+    np.testing.assert_array_equal(target,np.zeros(3))
+
+
+def test_window_motion_uses_rotated_corners_and_handles_quaternion_sign():
+    from multisite_reference import screen_motion_m
+    poses = np.tile(np.array([2.,1.,0.,1.,0.,0.,0.]),(21,1))
+    poses[1::2,3:] *= -1
+    assert screen_motion_m(poses) < 1e-10
+    poses[5,-1] += .01
+    assert screen_motion_m(poses) > .003
+
+
+def test_pooled_inventory_uses_two_responses_and_applies_dead_time_last():
+    from multisite_analysis import pooled_change, rate
+    # The 2 Bq first load contributes 4 and 8 cps. The second load has 1 Bq.
+    signals = np.array([[4., 8.], [7., 1.], [2., 1.]])
+    expected = rate(np.array([8.,13.])) - rate(np.array([13.,10.]))
+    np.testing.assert_allclose(pooled_change(signals, 0, 1, [2.,1.]), expected)
+    np.testing.assert_allclose(pooled_change(np.stack([signals]*2), 0, 1, [2.,1.]),
+                               np.stack([expected]*2))
+
+
+def test_displacement_uses_physical_frame_vertices():
+    from multisite_reference import screen_motion_m
+
+    # A small rotation about y moves the upper sheet edge furthest.
+    # The handle extends further in x but ends below the top of the frame.
+    theta = 1.1e-5
+    poses = np.tile([0., 0., 0., 1., 0., 0., 0.], (21, 1))
+    poses[1, [3,5]] = np.cos(theta/2), np.sin(theta/2)
+    radius = np.hypot(.9, .006)
+    np.testing.assert_allclose(screen_motion_m(poses), 2*radius*np.sin(theta/2), rtol=1e-8)
+    poses[1, 0] = .00003
+    assert screen_motion_m(poses) > 1e-5

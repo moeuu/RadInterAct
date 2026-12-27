@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,7 +29,7 @@ def budget(path):
         return 512
     if path.endswith("/RetainedActivity"):
         return 65536  # for EACH of the 21 recorded pad positions
-    if path.endswith("/DecontaminationWaste"):
+    if path.endswith("/StoredActivity"):
         return 2097152
     raise ValueError(f"unexpected emitter {path}")
 
@@ -48,6 +49,27 @@ def without_handle(geometry):
         raise ValueError("expected exactly one handle")
     rows.pop(matches[0])
     return "".join(rows)
+
+
+def screen_motion_m(track):
+    """Largest displacement of any frame corner from the scored midpoint."""
+    from itertools import product
+
+    from multisite_state import angular
+
+    poses = np.asarray(track)[:, -7:]
+    if poses.shape != (21, 7) or not np.isfinite(poses).all():
+        raise ValueError("invalid survey poses")
+    from radcounter.isaac.robot.payloads import screen_parts
+    from radcounter.isaac.robot.real_robots import RealRobotAssetConfig
+
+    # Displacement under a rigid transform is convex within a solid box.
+    # Evaluate each solid at its own eight vertices, including feet and handle.
+    signs = np.array(list(product((-0.5, 0.5), repeat=3)))
+    pieces = screen_parts(RealRobotAssetConfig().shield_grasp_offset_m)
+    vertices = np.vstack([part.center + signs * part.size for part in pieces])
+    world = np.stack([p[:3] + vertices @ angular(p[3:]).T for p in poses])
+    return float(np.linalg.norm(world - world[10], axis=-1).max())
 
 
 def collect(folder, code, seed, pilot=False, *, handle_check=False):
@@ -82,8 +104,12 @@ def collect(folder, code, seed, pilot=False, *, handle_check=False):
                     if branch == "contact" or w["stage"] != "shield":
                         continue
                     geometry = without_handle(geometry)
-                if w["stage"] != "stopped" and np.any(np.ptp(track[:, -7:], axis=0) > 1.0e-6):
-                    raise ValueError("moving shield in a static comparison")
+                # A quaternion component is not a distance. Active contact reports
+                # keep the body awake. Check physical motion at the extremities
+                # against 10 micrometres (1/40 of the foil thickness).
+                drift = screen_motion_m(track)
+                if w["stage"] != "stopped" and drift > 1.0e-5:
+                    raise ValueError(f"moving shield in a static comparison: {drift:g} m")
                 rows.append(f"{branch}/{w['stage']}")
                 dets = [
                     line.split()[1:] for line in geometry.splitlines() if line.startswith("probe ")
@@ -198,7 +224,9 @@ def evaluate(folder, out, binary, jobs, code, seed, pilot=False, *, handle_check
         group_ids=group_ids,
         probes=layout(code, pilot).xyz,
         wall_total_only=wall_total_only,
-        version="Geant4 11.2.1 FTFP_BERT EM option4 0.01 mm",
+        version="Geant4 "
+        + subprocess.check_output(["geant4-config", "--version"], text=True).strip()
+        + " FTFP_BERT EM option4 0.01 mm",
     )
     print(
         "DONE",

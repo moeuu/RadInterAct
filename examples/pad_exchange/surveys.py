@@ -23,15 +23,25 @@ PROBES = np.array([[13.79, 0.80, 1.15], [2.35, 0.94, 1.06], [-1.55, 1.01, 0.8]])
 SEED = 6701
 
 
-def obstacles(parts, poses):
-    for o in parts:
+def obstacles(parts, poses, scene):
+    for j,o in enumerate(parts):
         path = o["path"]
         if not path.startswith(("/World/Plant/", "/World/DisposalStorage/", "/World/LeadShield/")):
             continue
         m = np.array(o["matrix"])
         if o["owner"] != "/":
             m = poses[o["owner"]] @ m
-        if o["type"] == "Cube":
+        if "transport" not in o:
+            raise ValueError("re-export the stage to include its radiation materials")
+        material = o["transport"]
+        if not material:
+            continue
+        if o["type"]=="Mesh":
+            key = str(j)
+            if not np.all(scene[key+"f"]==3):
+                raise ValueError(f"expected triangular collision geometry at {path}")
+            solid = trimesh.Trimesh(scene[key+"v"], scene[key+"i"].reshape(-1,3), process=False)
+        elif o["type"] == "Cube":
             solid = trimesh.creation.box([o["size"]] * 3)
         elif o["type"] == "Cylinder":
             solid = trimesh.creation.cylinder(o["radius"], o["height"], sections=48)
@@ -41,14 +51,6 @@ def obstacles(parts, poses):
         else:
             raise ValueError(path)
         solid.apply_transform(m)
-        material = "steel"
-        if path.endswith("/LeadShield/Plate"):
-            material = "lead"
-        elif path.startswith("/World/Plant/") and (
-            any(k in path for k in ("Floor", "Wall"))
-            or path.split("/")[-1] in ("End0", "End1", "West")
-        ):
-            material = "concrete"
         yield RadiationTriangleMesh(solid.vertices, solid.faces, material, mesh_id=path)
 
 
@@ -79,17 +81,31 @@ def observations(motion, scene):
         )
         sample = min((tick + 1) // 2, len(track) - 1)
         poses = dict(zip(motion["paths"], track[sample].transpose(0, 2, 1), strict=True))
+        transform = np.asarray(parts[int(n)]["matrix"])
+        owner = parts[int(n)]["owner"]
+        if owner != "/":
+            transform = poses[owner] @ transform
+        emitters = centers @ transform[:3,:3].T + transform[:3,3]
         wall = surface[np.searchsorted(motion["ticks"], sample * 2, side="right") - 1]
         total, p1, p2, a, b = inventory[sample]
         if abs(wall.sum() - total) > 1e-4 or abs(total + p1 + p2 + a + b - 20e6) > 1e-4:
             raise ValueError("Stored and residual activities disagree")
         backend = EmbreeTransportBackend()
-        backend.build_scene(list(obstacles(parts, poses)), photon_materials())
+        backend.build_scene(list(obstacles(parts, poses, scene)), photon_materials())
         rate = np.full(3, np.sum(probe.background_cps_per_bin))
-        groups = [(centers, wall)]
+        groups = [(emitters, wall)]
         for name, amount in [("CartridgeA", p1 + a), ("CartridgeB", p2 + b)]:
             pos = poses["/World/" + name] @ np.array([0, 0, -0.020, 1])
             groups.append((pos[:3][None, :], np.array([amount])))
+        for j, part in enumerate(parts):
+            key = str(j)
+            if key+"bq" not in scene:
+                continue
+            points = scene[key+"v"][scene[key+"i"].reshape(-1,3)].mean(1)
+            m = np.asarray(part["matrix"])
+            if part["owner"]!="/":
+                m = poses[part["owner"]] @ m
+            groups.append((points @ m[:3,:3].T + m[:3,3], scene[key+"bq"]))
         for j, (sources, weights) in enumerate(groups):
             if weights.sum() == 0:
                 continue

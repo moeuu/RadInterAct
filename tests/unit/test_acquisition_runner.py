@@ -9,7 +9,7 @@ from scripts.run_gui_validation import _arguments, _GuiStepper, main
 
 @pytest.mark.parametrize("headless", [False, True])
 @pytest.mark.parametrize("cad", [False, True])
-def test_only_headless_cad_sets_kit_arguments(monkeypatch, headless, cad):
+def test_default_gui_preserves_kit_arguments(monkeypatch, headless, cad):
     class AppRequested(Exception):
         pass
 
@@ -72,3 +72,18 @@ def test_cad_headless_accepts_local_robot_assets_without_changing_the_gui_defaul
     )
     assert args.robot_assets_root == Path("installed")
     assert _arguments([]).robot_assets_root is None
+
+
+def test_optical_recording_keeps_the_viewport_and_runs_silently(monkeypatch):
+    class Requested(Exception):
+        pass
+
+    def capture(options):
+        assert not options["headless"] and not options["disable_viewport_updates"]
+        assert options["extra_args"] == ["--/app/audio/enabled=false"]
+        assert options["limit_cpu_threads"] == 4
+        raise Requested
+
+    monkeypatch.setitem(sys.modules, "isaacsim", SimpleNamespace(SimulationApp=capture))
+    with pytest.raises(Requested):
+        main(["--decontamination-smoke-test", "--record-scene", "recording"])

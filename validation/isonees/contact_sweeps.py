@@ -254,18 +254,17 @@ def attempt(app, folder, args):
             return projected_footprint(centroids, self.frame)
 
         def tick(self, dt_s, simulation_step):
-            previous = self.activity_bq.copy() if args.carry else None
+            previous = self.activity_bq.copy()
             center = self._previous_center
             result = super().tick(dt_s, simulation_step)
             if setup.face_sampling:
                 pad_frames.append(self.frame.copy())
             speed = 0.0 if center is None else np.linalg.norm(self._previous_center - center) / dt_s
-            if previous is not None:
-                # Retain the sparse actual transfer history for the moving
-                # pad comparison, independent of the detector response.
-                moved = previous - self.activity_bq
-                when = int(world.current_time_step_index)
-                transfers.extend((when, k, moved[k]) for k in np.flatnonzero(moved))
+            # Retain the sparse actual transfer history for the moving
+            # pad comparison, independent of the detector response.
+            moved = previous - self.activity_bq
+            when = int(world.current_time_step_index)
+            transfers.extend((when, k, moved[k]) for k in np.flatnonzero(moved))
             active.append(
                 (
                     int(world.current_time_step_index),
@@ -292,7 +291,7 @@ def attempt(app, folder, args):
             treatment_axis_local=(0.0, 0.0, 1.0),
             max_contact_distance_m=0.045,
             max_surface_speed_m_s=0.35,
-            transfer_mode="carry_to_waste" if args.carry else "transfer_to_waste",
+            transfer_mode="transfer_to_waste",
             random_seed=args.seed,
         ),
     )
@@ -320,7 +319,6 @@ def attempt(app, folder, args):
     np.testing.assert_allclose(
         IsaacRadiationSimulation._world_position(waste), receiver(args.layout)
     )
-    pad = stage.GetPrimAtPath(handler.pad_source_path) if args.carry else None
 
     bodies = [
         cfg.countermeasure_articulation,
@@ -340,10 +338,10 @@ def attempt(app, folder, args):
         if setup.pose_trace:
             poses.append([np.concatenate(_world_pose(stage, path)) for path in bodies])
         p = IsaacRadiationSimulation._world_position(
-            pad or stage.GetPrimAtPath(cfg.decon_tool_path)
+            stage.GetPrimAtPath(cfg.decon_tool_path)
         )
         stored = float(waste.GetAttribute("rad:source:activityBq").Get())
-        held = float(pad.GetAttribute("rad:source:activityBq").Get()) if pad else 0.0
+        held = 0.0
         wall = float(handler.activity_bq.sum())
         if min(held, stored, wall) < 0 or abs(held + stored + wall - initial.sum()) > 1e-4:
             raise RuntimeError("wall, pad, receiver do not conserve activity")
@@ -402,7 +400,7 @@ def attempt(app, folder, args):
     milestones = {"start": sample[0][0], "withdrawn": sample[-1][0]}
     attempts = []
     residuals = []
-    if survey is not None and not args.carry:
+    if survey is not None:
         attempts.append(asdict(report))
         residuals.append(handler.activity_bq.copy())
         if view:
@@ -427,51 +425,6 @@ def attempt(app, folder, args):
             )
             show(final=True)
             camera = view.finish()
-    deposited = False
-    if args.carry and report.success:
-        # Back off with the pad withdrawn before folding the arm to turn.
-        for x, yy, yaw, hold in [(13.01, y, 0.0, True), (12.90, -1.0, np.pi, False)]:
-            move = rover.navigate_to((x, yy), yaw, tolerance_m=0.028, keep_heading=hold)
-            note("travel", move.success, rover.base_pose(), move.message)
-            if not move.success:
-                raise RuntimeError("pad delivery: " + move.message)
-            if hold and not rover.stow_arm().success:
-                raise RuntimeError("cannot stow loaded pad")
-        milestones["arrived"] = int(world.current_time_step_index)
-        q = np.sqrt(0.5)
-        # The IK target is the wrist, not the active point on the pad.
-        # Aim inside the opening with clearance for the tracking tolerance.
-        for x in (12.40, 12.15):
-            move = rover.move_hand(np.array([x, -1.0, 0.98]), (q, 0.0, -q, 0.0), tolerance_m=0.022)
-            note(
-                "over receiver",
-                move.success,
-                move.position_error_m,
-                IsaacRadiationSimulation._world_position(pad),
-            )
-            if not move.success:
-                raise RuntimeError("arm failed to enter storage")
-            if setup.recovery == "drop" and x == 12.40:
-                try:
-                    handler.deposit_idealized_pad()
-                except ValueError as exc:
-                    if "outside receiver" not in str(exc):
-                        raise
-                    recovery["rejected"] = str(exc)
-                    recovery["rejected_tick"] = int(world.current_time_step_index)
-                    survey.measure("failed_release")
-                else:
-                    raise ValueError("release unexpectedly accepted during failure contrast")
-        record()
-        delivered = handler.deposit_idealized_pad()
-        np.testing.assert_allclose(delivered, report.removed_activity_bq)
-        milestones["released"] = int(world.current_time_step_index)
-        deposited = True
-        if survey is not None:
-            survey.measure("after_release")
-        for _ in range(120):
-            stepper.step()
-        record()
     stepper.before_step = None
     after = objects()
     collateral = np.linalg.norm(after[:, :3] - before[:, :3], axis=1)
@@ -480,11 +433,10 @@ def attempt(app, folder, args):
     trace = np.array(sample)
     if not np.isfinite(trace).all() or not np.all(np.diff(trace[:, 0]) == 1):
         raise ValueError("incomplete physics clock")
-    if args.carry:
-        inventory = np.zeros_like(initial)
-        for _, k, amount in transfers:
-            inventory[k] += amount
-        np.testing.assert_allclose(inventory, initial - handler.activity_bq, atol=1e-6)
+    inventory = np.zeros_like(initial)
+    for _, k, amount in transfers:
+        inventory[k] += amount
+    np.testing.assert_allclose(inventory, initial - handler.activity_bq, atol=1e-6)
     kappa = handler.treatment_model.dry_contact.rate_constant_s_inv
     np.testing.assert_allclose(
         handler.activity_bq,
@@ -503,7 +455,7 @@ def attempt(app, folder, args):
         seed=args.seed,
         command_limit=2 * setup.mean if args.study else SPEED_LIMIT.get(args.motion, 0.20),
         mean_limit=setup.mean if args.study else MEAN_LIMIT.get(args.motion, 0.10),
-        deposited=deposited,
+        deposited=False,
         ms=milestones,
         robot=assets["countermeasure_usd"].split("/Isaac/")[-1],
         report=asdict(report),
@@ -551,13 +503,10 @@ def main():
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--study", help="Opt-in physical contrast. See sweep_design.py")
     p.add_argument("--asset-root")
-    p.add_argument("--carry", action="store_true")
     p.add_argument("--movie", type=Path, help="Record the live interrupted-wipe demonstration")
     args = p.parse_args()
-    if args.movie and (args.study != "recovery/withdraw" or args.layout != "rooms" or args.carry):
+    if args.movie and (args.study != "recovery/withdraw" or args.layout != "rooms"):
         p.error("the recorded rework comparison uses recovery/withdraw in rooms")
-    if args.carry and args.layout != "near":
-        p.error("the delivery route needs the near receiver")
     if args.study:
         select(args.study, args.seed)
     elif (args.layout, args.motion, args.seed) not in tasks():

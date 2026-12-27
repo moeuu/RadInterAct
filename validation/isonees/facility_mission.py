@@ -2,7 +2,7 @@
 
 The imported building stays intact in collision and radiation. Two constructed
 sites change the work surface, routes and equipment. No four-room walls are
-inserted into the CAD. The cases use a position-gated ideal release.
+inserted into the CAD. Each release requires confirmed seating in the assigned bay.
 """
 
 from __future__ import annotations
@@ -126,55 +126,6 @@ def make_shell(path, site, layout=None):
     sd.GetRootLayer().Save()
 
 
-def preview_looks(stage, root):
-    from pxr import Gf, Sdf, UsdShade
-
-    if not stage.GetPrimAtPath(root + "/Looks"):
-        return
-    for name, rgb, metal in [
-        ("backtire_m", (0.034, 0.037, 0.043), 0.0),
-        ("Iron", (0.21, 0.22, 0.23), 0.7),
-        ("Gold", (0.65, 0.36, 0.083), 0.7),
-        ("logo_NVIDIA", (0.17, 0.19, 0.21), 0.0),
-    ]:
-        path = root + "/Looks/" + name
-        prim = stage.GetPrimAtPath(path)
-        if not prim:
-            continue
-        missing = False
-        for child in prim.GetChildren():
-            for attr in child.GetAttributes():
-                if attr.GetTypeName() == Sdf.ValueTypeNames.Asset:
-                    entry = attr.Get()
-                    if (
-                        entry
-                        and str(entry.path).endswith((".png", "Gold.mdl", "Iron.mdl"))
-                        and not entry.resolvedPath
-                    ):
-                        missing = True
-        if not missing:
-            continue
-        # The two wheel visuals instance this material layer separately.
-        # Only their visual nodes are expanded, never the wheel colliders.
-        visual = stage.GetPrimAtPath(root)
-        if visual.IsInstance():
-            visual.SetInstanceable(False)
-            prim = stage.GetPrimAtPath(path)
-        for child in list(prim.GetChildren()):
-            child.SetActive(False)
-        for attr in prim.GetAttributes():
-            if attr.GetName().startswith("outputs:mdl:"):
-                attr.SetConnections([])
-        shader = UsdShade.Shader.Define(stage, path + "/LocalPreview")
-        shader.CreateIdAttr("UsdPreviewSurface")
-        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
-        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.68)
-        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(metal)
-        UsdShade.Material(prim).CreateSurfaceOutput().ConnectToSource(
-            shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
-        )
-
-
 def prepare(app, args, folder):
     import omni.usd
     from pxr import UsdGeom
@@ -232,11 +183,6 @@ def prepare(app, args, folder):
     add_real_robot_references(
         stage, config=cfg, include_measurement=True, assets_root=args.asset_root
     )
-    if bench or getattr(args, "movie", None):
-        # Keep all edits confined to this session. The small lab installation
-        # lacks two vendor MDLs and five robot decal / tire images.
-        for suffix in ("", "/wheel_left/visual", "/wheel_right/visual"):
-            preview_looks(stage, cfg.measurement_root + suffix)
     for _ in range(100):
         app.update()
     path = create_decontamination_activity_map(folder / "map.npz")
@@ -369,11 +315,13 @@ def setup(app, args, folder, *, controller=None, tool=None, exchange=None):
 
 
 def run(app, args, folder):
-    from pxr import Gf
+    from radcounter.isaac.robot.pad_exchange import ExchangeStation
     from radcounter.isaac.robot.real_robots import _world_pose
     from radcounter.isaac.runtime.simulation import IsaacRadiationSimulation
-
-    cfg, stage, world, step, rover, carter, handler, cfg_data = setup(app, args, folder)
+    station = ExchangeStation(STATION)
+    cfg, stage, world, step, rover, carter, handler, cfg_data = setup(
+        app, args, folder, exchange=station
+    )
     model = MultipleScatterModel(histories=4096, seed=96487, workers=2, world_bounds_m=WORLD)
     sim = IsaacRadiationSimulation(stage, replace(cfg_data, buildup_model=model))
     solids = sim.transport._geometry.values()
@@ -390,7 +338,7 @@ def run(app, args, folder):
     started = perf_counter()
     endpoints = ((-9.5, -1.8, 1.15), (-11.8, 2.2, 1.1), (-15.0, 2.2, 0.8))
     held = stage.GetPrimAtPath(handler.pad_source_path)
-    case = stage.GetPrimAtPath(handler.config.waste_source_path)
+    case = stage.GetPrimAtPath(station.pads[0]+"/StoredActivity")
 
     view = None
     if args.movie:
@@ -494,6 +442,8 @@ def run(app, args, folder):
         return True
 
     def mission():
+        station.notify=note
+        station.grip()
         note("start", args.site, faces)
         if not rover.stow_arm().success:
             return "stow"
@@ -546,31 +496,15 @@ def run(app, args, folder):
         # Finish the loaded approach along the receiver normal instead of
         # requiring the last pivot to settle exactly over the release pose.
         if not drive(
-            [(-10.65, 0.25, None), (-13.48, 0.35, None), (-13.48, 2.2, 0.0), (-12.71, 2.2, 0.0)]
+            [(-10.65, 0.25, None), (-13.48, 0.35, None), (-13.48, 2.2, 0.0), (-12.54, 2.2, 0.0)]
         ):
             return "carry"
         shot("Transfer to the receiver", "release")
-        lid = stage.GetPrimAtPath("/World/DisposalStorage/WipeReceiver/CapA")
-        offset = lid.GetAttribute("xformOp:translate")
-        closed = offset.Get()
-        offset.Set(closed + Gf.Vec3d(0, 0.24, 0))
-        for x in (-12.18, -11.93):
-            move = rover.move_hand(
-                np.array([x, 2.2, 0.96]), (np.sqrt(0.5), 0, np.sqrt(0.5), 0), tolerance_m=0.02
-            )
-            note(
-                "release_approach",
-                move.success,
-                _world_pose(stage, handler.pad_source_path)[0].tolist(),
-            )
-            if not move.success:
-                return "wrist"
         try:
-            deposited = handler.deposit_idealized_pad()
-        except ValueError as exc:
+            deposited = station.store()
+        except (ValueError,RuntimeError) as exc:
             note("gate", str(exc))
             return "transfer"
-        offset.Set(closed)
         note("deposited", deposited)
         survey("collected")
         shot("Approach the shield", "travel")

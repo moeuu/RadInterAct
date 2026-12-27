@@ -315,6 +315,7 @@ def test_handling_declares_empty_wipe_receiver_without_changing_inventory():
     tool.stage = stage
     tool.config = SimpleNamespace(transfer_mode="transfer_to_waste", waste_source_path="/World/W")
     tool.surface_path = "/World/Wall"
+    tool.tool_path = "/World/Pad"
     tool._wipe_receiver = "/World/Wipes"
     tool._waste_disposal = SimpleNamespace(storage_prim_path="/World/Store")
     tool.prepare_wipe_receiver()
@@ -327,7 +328,7 @@ def test_handling_declares_empty_wipe_receiver_without_changing_inventory():
     assert waste.GetAttribute("rad:source:activityBq").Get() == 120.0
 
 
-def test_pad_holds_and_moves_source_until_it_enters_receiver():
+def test_pad_never_credits_an_unseated_cartridge_even_above_receiver():
     usd = pytest.importorskip("pxr.Usd")
     geom = pytest.importorskip("pxr.UsdGeom")
     sdf = pytest.importorskip("pxr.Sdf")
@@ -345,31 +346,24 @@ def test_pad_holds_and_moves_source_until_it_enters_receiver():
     wall.CreateAttribute("rad:source:isotopeId", sdf.ValueTypeNames.String).Set("Cs-137")
     tool = ContactDrivenDecontaminator.__new__(ContactDrivenDecontaminator)
     tool.stage = stage
-    tool.config = DecontaminationConfig(transfer_mode="carry_to_waste")
+    tool.config = DecontaminationConfig()
+    tool.exchange = None
     tool.surface_path, tool.tool_path = "/World/Wall", "/World/Pad"
-    tool._wipe_receiver = None
-    tool._waste_disposal = SimpleNamespace(
-        storage_prim_path="/World/Store", zone_path="/World/Zone"
-    )
     tool.prepare_wipe_receiver()
     pad = stage.GetPrimAtPath(tool.pad_source_path)
-    waste = stage.GetPrimAtPath(tool.config.waste_source_path)
     tool._credit_pad(80.0)
     tool._credit_pad(40.0)
     tool.prepare_wipe_receiver()
     assert pad.GetAttribute("rad:source:hiddenFromEstimator").Get()
-    with pytest.raises(ValueError, match="outside receiver"):
-        tool.deposit_idealized_pad()
-    assert waste.GetAttribute("rad:source:activityBq").Get() == 0
-    assert pad.GetAttribute("rad:source:activityBq").Get() == 120.0
-    shift.Set((0.7, 0.1, 0.8))
-    np.testing.assert_allclose(
-        geom.XformCache().GetLocalToWorldTransform(pad).ExtractTranslation(), (0.7, 0.1, 0.78)
-    )
-    assert tool.deposit_idealized_pad() == 120.0
-    assert tool.deposit_idealized_pad() == 0.0
-    assert waste.GetAttribute("rad:source:activityBq").Get() == 120.0
-    assert pad.GetAttribute("rad:source:activityBq").Get() == 0.0
+    for x in (2., .7):
+        shift.Set((x, .1, .8))
+        np.testing.assert_allclose(
+            geom.XformCache().GetLocalToWorldTransform(pad).ExtractTranslation(), (x, .1, .78)
+        )
+        with pytest.raises(ValueError, match="receiver"):
+            tool.deposit_pad()
+        assert pad.GetAttribute("rad:source:activityBq").Get() == 120.0
+        assert not stage.GetPrimAtPath(tool.config.waste_source_path)
 
 
 def test_only_a_front_facing_wall_can_guide_load_recovery():
@@ -641,7 +635,7 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert "initial_distance_m / 0.25 * 60.0" in controller
     assert "destination_grasp = destination_root + grasp_offset" in controller
     assert "yaw_delta = placement_yaw - pickup_yaw" not in controller
-    assert controller.count("self.set_gripper(0.016)") == 2
+    assert controller.count("self._close_on_key(") == 2
     assert "shield_grasp_offset_m: tuple[float, float, float] = (-0.24, 0.0, 0.59)" in controller
     assert "handle_outer_x = cfg.shield_grasp_offset_m[0] - 0.04" in controller
     assert "(0.0, -0.50, 0.25)" in controller
@@ -650,11 +644,10 @@ def test_gui_validation_uses_articulated_motion_without_tool_teleport() -> None:
     assert '"lift_transport"' in controller
     assert "retract_xy = pickup_base[:2] - grasp_position[:2]" in controller
     assert "grasp_position + retract_world" in controller
-    assert "self._release_object(restore_collisions=False)" in controller
-    release_index = controller.index("self._release_object(restore_collisions=False)")
-    retract_index = controller.index("self.move_hand(preplace)", release_index)
-    restore_index = controller.index("self._restore_grasp_collisions()", retract_index)
-    assert release_index < retract_index < restore_index
+    release = controller.split("def _release_object(",1)[1].split("def execute_pick_and_place",1)[0]
+    assert 'physics:velocity' not in release and 'physics:angularVelocity' not in release
+    assert '_restore_grasp_collisions' not in controller
+    assert 'settled = self._settled(object_path)' in controller
 
     rules = (root / "docs/decontamination-authoring-rules.md").read_text(encoding="utf-8")
     assert "Gaussian lobes plus correlated sinusoidal roughness" in rules
@@ -869,8 +862,9 @@ def test_complex_facility_authoring_declares_auditable_metadata() -> None:
         assert attribute_name in source
     assert "same_visible_irregular_collision_activity_mesh" in source
     assert "def _author_staging_lead_shield" in source
-    assert source.count("CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.10))") >= 2
-    assert source.count("half_scale=(0.18, 0.30, 0.035)") >= 2
+    assert 'mass.CreateMassAttr(2.2)' not in source
+    assert 'screen_parts(grasp_offset_m)' in source
+    assert 'DENSITY_KG_M3["lead"] * thickness' in source
     assert '"rad:shield:inventoryId"' in source
     assert '"staging-shield-02"' in source
     assert "if cfg.include_validation_facility else None" in source

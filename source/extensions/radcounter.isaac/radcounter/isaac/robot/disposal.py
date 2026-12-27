@@ -167,3 +167,27 @@ def apply_disposal_state(
         configuration.storage_prim_path,
         configuration.storage_geometry_paths,
     )
+
+def contains_released_payload(stage, target, zone, *, held):
+    """The vertical tolerance covers contact skin only. Check support independently."""
+    import numpy as np
+    from pxr import UsdGeom
+
+    if held or not target or not zone:
+        return False
+    cache = UsdGeom.BBoxCache(0., [UsdGeom.Tokens.default_, UsdGeom.Tokens.render],
+                              useExtentsHint=False, ignoreVisibility=True)
+    def extents(prim):
+        box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+        return np.array(box.GetMin()), np.array(box.GetMax())
+    lo, hi = extents(zone)
+    a,b = extents(target)
+    if not np.isfinite([lo,hi,a,b]).all() or (lo>=hi).any() or (a>=b).any():
+        return False
+    # The painted disposal zone may overlap the enclosure floor.
+    storage = zone.GetAttribute("rad:disposal:storagePrimPath")
+    root = storage.Get() if storage else None
+    floor = stage.GetPrimAtPath(str(root)+"/Bottom") if root else None
+    top = extents(floor)[1][2] if floor else hi[2]
+    return bool((a[:2]>=lo[:2]-0.002).all() and (b[:2]<=hi[:2]+0.002).all()
+                and abs(a[2]-top)<=.005)

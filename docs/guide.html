@@ -19,7 +19,7 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap bar">
   <a class="brand" href="./"><img src="media/mark.svg" alt="" width="34" height="34">RadInterAct</a>
-  <a class="version" href="https://github.com/moeuu/RadInterAct/releases/tag/v1.0">v1.0</a>
+  <a class="version" href="https://github.com/moeuu/RadInterAct/releases/latest">v1.1.0</a>
   <nav aria-label="Main">
     <a href="./#inspection">Demos</a>
     <a href="guide.html" aria-current="page">Documentation</a>
@@ -46,7 +46,7 @@
     <p>Start with a detector in free space. Add geometry and robot interaction when you need them. The command names and Python imports use <code>radcounter</code>.</p>
     <h2 id="first-run">Run your first survey</h2>
     <p>Install Git and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. These Bash commands use the tagged release and Python 3.12. The analytic example runs on a CPU without a separate simulator.</p>
-    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>git clone --branch v1.0 https://github.com/moeuu/RadInterAct.git
+    <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>git clone --branch v1.1.0 https://github.com/moeuu/RadInterAct.git
 cd RadInterAct
 uv sync --locked
 uv run radcounter-validate configs/scenarios/analytic_free_space.yaml
@@ -90,8 +90,8 @@ export PYTHONPATH="$PWD:$PWD/build/native/python${PYTHONPATH:+:$PYTHONPATH}"</co
     <p>After reviewing and accepting NVIDIA’s license terms for the installation, launch the interactive example. The asset loader needs access to the robot models. For a local asset root, append <code>--robot-assets-root /path/to/assets</code> where that directory contains <code>Isaac/Robots</code>.</p>
     <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>OMNI_KIT_ACCEPT_EULA=YES uv run --project "$RADCOUNTER_ISAAC_ROOT" --locked \
   python scripts/run_gui.py --photon-transport multiple_scatter</code></pre></div>
-    <p>Use the <strong>Operations</strong> window to choose a profile and the camera controls to follow a robot. The screenshot shows the archived four-room study. The <a href="#experiment">current demonstration</a> has a powered lid and detachable cartridges.</p>
-    <img src="media/console.jpg" alt="Four-room study view showing the robot carrying the screen, wheel motion, floor plan and detector readings" width="1856" height="1044" loading="lazy">
+    <p>Use the <strong>Operations</strong> window to choose a profile and the camera controls to follow a robot. Here the operator follows the pad across a wall in the generic building CAD. See the <a href="#experiment">four-room mission</a> for the complete sequence.</p>
+    <img src="media/console.jpg" alt="The service arm wiping a wall in the Isaac Sim operator view, with the work area and detector readings" width="1440" height="900" loading="lazy">
     <p><a href="https://github.com/moeuu/RadInterAct/blob/main/docs/isaac-workflow.md">Isaac workflow</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/robot-monitoring.md">Monitoring and cameras</a> · <a href="https://github.com/moeuu/RadInterAct/blob/main/docs/natural-language-control.md">Optional local commands</a></p>
     <h2 id="transport">Choose the photon calculation</h2>
     <p>The GUI accepts <code>--photon-transport</code>. The headless scenario specifies a backend and a scattering model in its radiation settings.</p>
@@ -124,13 +124,13 @@ ros2 interface show radcounter_msgs/action/ExecuteRobotTask</code></pre></div>
     <p class="note">The corridor is fictional. <a href="https://photo.tepco.co.jp/date/2014/201406-j/140620-01j.html">TEPCO’s Unit 3 photographs</a> informed the ducts, weathered drums and debris. All geometry and source locations were created for the simulation. The readings do not represent site measurements.</p>
     <p><a href="https://github.com/moeuu/RadInterAct/tree/main/examples/inspection_gallery">Build the scene and reproduce the drive</a> · <a href="media/inspection.csv" download>Detector trace (CSV)</a> · <a href="media/viewport.mp4">Isaac Sim MP4</a> · <a href="media/inspection.mp4">Cycles MP4</a></p>
     <h2 id="experiment">Four-room example</h2>
-    <p>The <a href="./#demo">46.5-second replay</a> follows one Isaac Sim run with a two-bay collection case (seed 6701). The robot opens a powered slide, lowers the pad and releases the cartridge. Each drop and the spare pickup play at simulation speed. Travel and cleaning are condensed. The 1080p replay uses the measured rigid-body transforms and the same irregular deposit that the pad contacted.</p>
+    <p>The <a href="./#demo">four-room video</a> follows one Isaac Sim run with a two-bay collection case (seed 6701). The robot opens a powered slide, lowers the pad and releases the cartridge. Each drop and the spare pickup play at simulation speed. Travel and cleaning are condensed. The 1080p replay uses the measured rigid-body transforms and the same irregular deposit that the pad contacted.</p>
     <p>The robot can only transfer the load after the entire cartridge is inside its bay and the floor supports it for 18 consecutive quiet physics steps. Until then, the radiation source follows the cartridge. The gripper engages a separate clean cartridge after shield placement. <a href="https://github.com/moeuu/RadInterAct/tree/main/examples/pad_exchange">Run this mission or the short station test.</a></p>
     <p>To try the exchange without the long drive, start in the project root with the <a href="#isaac">Isaac environment above</a>. Choose a new output directory on each run. Omit <code>--bench</code> for the full mission.</p>
     <div class="shell"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0"><code>"$RADCOUNTER_ISAAC_ROOT/.venv/bin/python" scripts/run_gui.py --pad-exchange --bench \
   --asset-root "$RADCOUNTER_ISAAC_ROOT/assets" --output-directory outputs/station</code></pre></div>
-    <p>The <a href="media/surveys.csv" download>five surveys</a> are calculations on recorded states. R, W and P refer to the work surface, collection case and remote monitor. Each window holds the state fixed for 20 simulated seconds. The table pairs expected rates with Poisson samples. At P the expected rate falls from 9.68 to 8.78 counts/s on placement and rises to 9.49 after the second delivery.</p>
-    <p>The <a href="https://github.com/moeuu/RadInterAct/blob/main/validation/isonees/REPRODUCE.md">archived three-facility study</a> uses a smaller case and an ideal position gate. Its measurements and Geant4 comparisons cover that earlier configuration. This mechanical demonstration has its own motion and synthetic readings.</p>
+    <p>The <a href="media/surveys.csv" download>five surveys</a> come from the first four-room remote-pickup run (seed 6701). Each 20 s window pairs an expected rate with a simulated count. R, W and P mark the work surface, collection case and remote monitor. Follow the same cartridge from the surface into the case to see why R and W respond differently.</p>
+    <p><a href="https://github.com/moeuu/RadInterAct/blob/main/validation/isonees/REPRODUCE.md">Reproduce the three-facility study</a> with the same exchange station. Geant4 evaluates photon transport at the source locations and shield poses recorded during the run.</p>
 
     <h2 id="help">Troubleshooting</h2>
     <h3>The command is missing</h3>

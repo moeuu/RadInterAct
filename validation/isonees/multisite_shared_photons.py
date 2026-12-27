@@ -17,7 +17,7 @@ from multisite_reference import BATCHES
 from route_checks import score
 from verify_readings import write
 
-HISTORIES = 131_072
+HISTORIES = 524_288
 
 
 def run(folder, binaries, jobs):
@@ -49,11 +49,14 @@ def run(folder, binaries, jobs):
                         x = x[x[:, 3] > 0]
                         geom = Path(td) / f"{name}_{part}.txt"
                         geom.write_text(str(d["geometry"][step]))
+                    # Match the emitting site and direction, retaining the measured
+                    # position of each seated cartridge at each survey midpoint.
                     if not part:
-                        src = Path(td) / (name + ".tsv")
-                        np.savetxt(src, x, fmt="%.17g")
                         fixed = x
-                    np.testing.assert_array_equal(x, fixed)
+                    np.testing.assert_array_equal(x[:, 3], fixed[:, 3])
+                    np.testing.assert_allclose(x[:, :3], fixed[:, :3], atol=1e-6, rtol=0)
+                    src = geom.with_suffix(".tsv")
+                    np.savetxt(src, x, fmt="%.17g")
                     for batch in range(BATCHES):
                         rng = start + 113 * batch
                         job = pool.submit(

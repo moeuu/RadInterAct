@@ -1,60 +1,73 @@
 WEBVTT
 
-00:00.000 --> 00:02.900
-A survey robot enters the work area.
+00:00:00.000 --> 00:00:02.100
+The survey robot reaches the monitoring station in room 3.
 
-00:03.000 --> 00:05.000
-A mobile arm presses a pad to the wall.
+00:00:02.100 --> 00:00:04.667
+The service robot approaches the deposit.
 
-00:05.050 --> 00:08.950
-The pad collects material from the
-patches it touches.
+00:00:04.667 --> 00:00:10.533
+The pad wipes the contaminated surface.
 
-00:09.000 --> 00:10.950
-The first load travels to room 1.
+00:00:10.533 --> 00:00:11.700
+The first load remains on the pad.
 
-00:11.000 --> 00:13.950
-The powered lid slides open.
-The arm lowers the cartridge.
+00:00:11.700 --> 00:00:14.600
+The arm carries the load to the case.
 
-00:14.000 --> 00:15.400
-The fingers open above the first bay.
+00:00:14.600 --> 00:00:17.133
+The lid slides open and the arm lowers the cartridge.
 
-00:15.500 --> 00:16.490
-The cartridge falls onto the floor.
+00:00:17.133 --> 00:00:19.467
+The gripper releases the cartridge. It drops into the bay.
 
-00:16.500 --> 00:18.990
-The arm clears the case.
-The cover slides shut.
+00:00:19.467 --> 00:00:20.500
+The cartridge rests on the floor. The lid closes.
 
-00:19.000 --> 00:21.950
-The gripper lifts a screen in room 4.
+00:00:20.500 --> 00:00:23.167
+Both fingers engage the handle. The arm lifts the screen.
 
-00:22.000 --> 00:25.950
+00:00:23.167 --> 00:00:26.200
 The robot turns with the screen raised.
 
-00:26.000 --> 00:28.950
-It carries the screen into room 1.
+00:00:26.200 --> 00:00:28.800
+The robot carries the screen through the doorway.
 
-00:29.000 --> 00:32.950
-The robot places the screen
-between the case and the monitor.
+00:00:28.800 --> 00:00:31.833
+The robot turns with the screen raised.
 
-00:33.000 --> 00:34.960
-The gripper closes on a clean cartridge.
+00:00:31.833 --> 00:00:34.433
+The robot carries the screen through the doorway.
 
-00:35.000 --> 00:36.990
-The arm lifts it from the cradle.
+00:00:34.433 --> 00:00:37.467
+The robot turns with the screen raised.
 
-00:37.000 --> 00:39.980
-The new pad collects more material.
+00:00:37.467 --> 00:00:40.067
+The robot carries the screen through the doorway.
 
-00:40.000 --> 00:41.980
-The lid opens for the second delivery.
+00:00:40.067 --> 00:00:43.100
+The robot turns with the screen raised.
 
-00:42.000 --> 00:44.470
-The second cartridge drops into
-the neighboring bay.
+00:00:43.100 --> 00:00:45.733
+The screen settles after release.
 
-00:44.500 --> 00:46.480
-The lid closes over both loads.
+00:00:45.733 --> 00:00:47.567
+The arm approaches the spare cartridge.
+
+00:00:47.567 --> 00:00:50.367
+The gripper couples to the clean cartridge and lifts it.
+
+00:00:50.367 --> 00:00:55.200
+A second wipe acts on the remaining deposit.
+
+00:00:55.200 --> 00:00:57.500
+The lid slides open and the arm lowers the cartridge.
+
+00:00:57.500 --> 00:00:59.833
+The gripper releases the cartridge. It drops into the bay.
+
+00:00:59.833 --> 00:01:00.867
+The cartridge rests on the floor. The lid closes.
+
+00:01:00.867 --> 00:01:02.067
+The two cartridges emit from separate bays.

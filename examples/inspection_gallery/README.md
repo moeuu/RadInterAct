@@ -10,7 +10,7 @@ Drive a six-wheel rover past a fallen drum. The recorded path connects three too
 - **RadInterAct** computes a moving detector's expected count rate from the pose track using direct and scattered photons.
 - **Blender** builds the visual scene and replays the same seven rigid transforms with a mast camera and four exterior views. The Cycles movie is rendered offline.
 
-The inspection is an example on `main` after the v1.0 release. The [four-room study](../../validation/isonees/REPRODUCE.md) uses a separate scene and robot.
+The [four-room study](../../validation/isonees/REPRODUCE.md) uses a separate scene and robot.
 
 ## Build and drive
 

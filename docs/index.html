@@ -19,7 +19,7 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap bar">
   <a class="brand" href="./"><img src="media/mark.svg" alt="" width="34" height="34">RadInterAct</a>
-  <a class="version" href="https://github.com/moeuu/RadInterAct/releases/tag/v1.0">v1.0</a>
+  <a class="version" href="https://github.com/moeuu/RadInterAct/releases/latest">v1.1.0</a>
   <nav aria-label="Main">
     <a href="./#inspection">Demos</a>
     <a href="guide.html">Documentation</a>
@@ -69,6 +69,7 @@
       <h2>Where did the activity go?</h2>
       <p class="intro">Watch a loaded cartridge fall into the case. After placing the shield, the robot picks up a clean cartridge for the next wipe. Compare the three probes at each stage below.</p>
       <a class="text-link" href="media/surveys.csv" download>Survey data <span>↓ CSV</span></a>
+      <p class="fineprint">More 1080p runs &nbsp; <a href="https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/local-pickup.mp4">Local pickup</a> · <a href="https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/pipe-gallery.mp4">Pipe gallery</a> · <a href="https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/vessel.mp4">Vessel</a></p>
     </div>
   <figure class="film" id="demo">
     <video controls playsinline preload="metadata" poster="media/shield.jpg" aria-label="Four-room simulation. Silent, time-compressed footage with English descriptions." aria-describedby="recording">
@@ -76,16 +77,16 @@
       <track kind="captions" src="media/four-rooms.vtt" srclang="en" label="English">
       <a href="media/four-rooms.mp4">Watch the recording</a>
     </video>
-    <figcaption id="recording"><strong>Four-room mission</strong><span>46.5 s · 1080p</span><a href="media/four-rooms.mp4" download>MP4 ↓</a></figcaption>
+    <figcaption id="recording"><strong>Four-room mission</strong><span>62.1 s · 1080p</span><a href="media/four-rooms.mp4" download>MP4 ↓</a></figcaption>
   </figure>
   </div>
   <div id="experiment" hidden>
     <div class="steps" role="group" aria-label="Survey stage">
       <button type="button" aria-pressed="false" data-photo="survey" data-time="0"><span>01</span>Initial survey</button>
-      <button type="button" aria-pressed="false" data-photo="wipe" data-time="3"><span>02</span>On the pad</button>
-      <button type="button" aria-pressed="true" data-photo="handoff" data-time="11"><span>03</span>First delivery</button>
-      <button type="button" aria-pressed="false" data-photo="shield" data-time="19"><span>04</span>Shield placed</button>
-      <button type="button" aria-pressed="false" data-photo="repeat" data-time="33"><span>05</span>Second delivery</button>
+      <button type="button" aria-pressed="false" data-photo="wipe" data-time="5"><span>02</span>On the pad</button>
+      <button type="button" aria-pressed="true" data-photo="handoff" data-time="14.6"><span>03</span>First delivery</button>
+      <button type="button" aria-pressed="false" data-photo="shield" data-time="40"><span>04</span>Shield placed</button>
+      <button type="button" aria-pressed="false" data-photo="repeat" data-time="55.2"><span>05</span>Second delivery</button>
     </div>
     <div class="comparison">
       <div class="still">
@@ -110,8 +111,8 @@
       </div>
     </div>
   </div>
-  <p id="fallback">The first delivery reduced the expected wall rate from 551.84 to 60.72 counts/s and raised the rate by the case from 2.14 to 236.02 counts/s. <a href="media/surveys.csv">View all five surveys.</a></p>
-  <div class="source-note"><span>One simulated run · 20 MBq of cesium-137 · 20 s per static survey</span><a href="guide.html#experiment">Methods and limitations →</a></div>
+  <p id="fallback">Follow the load from the wall to the pad and into its bay. <a href="media/surveys.csv">View all five surveys.</a></p>
+  <div class="source-note"><span>Four-room trial 6701 · 20 MBq of cesium-137 · 20 s per survey</span><a href="guide.html#experiment">How the surveys work →</a></div>
 </div></section>
 
 <section class="wrap start" id="start">
