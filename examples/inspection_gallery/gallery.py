@@ -216,7 +216,7 @@ def overhead():
         light((x, -2.22, 1.95), "AREA", (0.52, 0.74, 1), 9, (0.75, 0.09), (x, -0.6, 0.86))
 
 
-def cabinet(x, y):
+def cabinet(x, y, power_label):
     sy = 1 if y > 0 else -1
     front = y - sy * 0.209
     box((x, y, 1.1), (0.93, 0.395, 2.17), "gunmetal", 0.012)
@@ -225,7 +225,7 @@ def cabinet(x, y):
         box((xp, front, 1.11), (0.447, 0.05, 2.06), "box", 0.009)
         box((xp, front - sy * 0.03, 1.69), (0.347, 0.023, 0.071), "chalk")
         label(
-            "補機電源   " + str(20 + int(abs(x) * 3) + j),
+            power_label + "   " + str(20 + int(abs(x) * 3) + j),
             (xp, front - sy * 0.044, 1.69),
             0.046,
             -sy * Y,
@@ -359,7 +359,7 @@ def rubble():
         ring((2.64, 1.49, 0.025 + 0.028 * i), Z, 0.366 + i * 0.016, 0.018, "black", 44)
 
 
-def build():
+def build(signs):
     root("Gallery")
     for name, center, size in SHELL:
         if name == "Deck":
@@ -399,16 +399,16 @@ def build():
     service_lines()
     overhead()
     for x in (-6.9, -5.03, -1.73, -0.765, 3.45, 6.4, 7.37):
-        cabinet(x, -2.205)
-    cabinet(-3.93, 2.198)
-    cabinet(7.99, 2.198)
+        cabinet(x, -2.205, signs["power"])
+    cabinet(-3.93, 2.198, signs["power"])
+    cabinet(7.99, 2.198, signs["power"])
     ladder(1.29)
     ladder(-6.79)
     for x in (-4.27, -0.12, 4.72):
         box((x, 2.37, 1.64), (0.59, 0.112, 0.49), "zinc")
         box((x, 2.306, 1.64), (0.556, 0.026, 0.453), "paint")
         box((x, 2.283, 1.64), (0.353, 0.01, 0.116), "amber")
-        label("高 電 圧", (x, 2.275, 1.64), 0.12, -Y)
+        label(signs["voltage"], (x, 2.275, 1.64), 0.12, -Y)
         for j in (-0.18, -0.12, 0.11, 0.18):
             rod((x + j, 2.363, 0.21), (x + j, 2.363, 1.4), 0.021, "black")
         for h in (0.44, 0.87, 1.295):
@@ -436,7 +436,7 @@ def build():
         box((x, 0, 2.75), (0.18, 0.54, 0.2), "on")
         label("←  EXIT", (x + side * 0.093, 0, 2.75), 0.159, X * side)
         box((x + side * 0.096, 0.51, 1.374), (0.009, 0.355, 0.141), "amber")
-        label("立入制限", (x + side * 0.103, 0.51, 1.374), 0.094, X * side)
+        label(signs["access"], (x + side * 0.103, 0.51, 1.374), 0.094, X * side)
         for y in (-0.875, 0.875):
             for z in (0.262, 1.068, 2):
                 cyl((x + side * 0.121, y, z), Z, 0.03, 0.164, "steel")

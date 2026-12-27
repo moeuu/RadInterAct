@@ -38,7 +38,7 @@ def wheel(index, side):
     box((0, side * 0.066, 0.057), (0.009, 0.004, 0.026), "amber", 0.0005)
 
 
-def build():
+def build(vehicle_label):
     root("Rover")
     box((0, 0, -0.036), (0.848, 0.4, 0.158), "gunmetal", 0.019)
     box((0, 0, 0.059), (0.83, 0.414, 0.104), "enamel", 0.013)
@@ -102,7 +102,7 @@ def build():
     label("RI  /  06", (-0.146, -0.183, 0.211), 0.048, -Y)
     for side in (-1, 1):
         box((0.15, 0.313 * side, 0.04), (0.202, 0.028, 0.049), "gunmetal", 0.005)
-        label("調査  /  06", (0.15, 0.329 * side, 0.04), 0.036, Y * side, "chalk")
+        label(vehicle_label + "  /  06", (0.15, 0.329 * side, 0.04), 0.036, Y * side, "chalk")
         for i in range(9):
             x = -0.36 + 0.091 * i
             cyl((x, 0.28 * side, 0.107), Z, 0.007, 0.008, "steel", 6)

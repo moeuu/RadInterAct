@@ -1,6 +1,7 @@
 """Render the recorded rigid-body poses or export the registered visual assembly."""
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -129,8 +130,21 @@ def motion():
     return poses
 
 
+def sign_text(path):
+    labels = {"power": "AUX", "voltage": "HV", "access": "STAFF", "rover": "RI"}
+    if path:
+        overrides = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(overrides, dict) or not overrides.keys() <= labels.keys():
+            raise ValueError("Supply a JSON object with power, voltage, access or rover keys")
+        if not all(isinstance(text, str) and text.strip() for text in overrides.values()):
+            raise ValueError("Each sign must have a text label")
+        labels.update(overrides)
+    return labels
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--signs", type=Path, help="Override short sign labels with a UTF-8 JSON file")
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--samples", type=int, default=12)
     p.add_argument("--frames", nargs="+", type=int)
@@ -154,9 +168,10 @@ def main():
 
         package(motion(), camera_at)
         return
+    signs = sign_text(args.signs)
     geometry.materials()
-    gallery.build()
-    rover.build()
+    gallery.build(signs)
+    rover.build(signs["rover"])
     geometry.flush()
     roots = [geometry.ROOTS["Rover"]] + [geometry.ROOTS[f"Wheel{i}"] for i in range(len(HUBS))]
     if args.export:

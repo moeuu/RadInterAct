@@ -14,7 +14,7 @@ The inspection is an example on `main` after the v1.0 release. The [four-room st
 
 ## Build and drive
 
-Use Linux, a working Isaac Sim 6.0.1 Python environment, and the [RadInterAct native build](../../docs/native-embree.md). The scene was rendered with Blender 4.5 LTS. Its bundled Python provides the USD bindings. Install Noto Sans CJK for Japanese signs. FFmpeg is only needed for MP4 output.
+Use Linux, a working Isaac Sim 6.0.1 Python environment, and the [RadInterAct native build](../../docs/native-embree.md). The scene was rendered with Blender 4.5 LTS. Its bundled Python provides the USD bindings. Install Noto Sans CJK for Japanese signs if you localize the scene. FFmpeg is only needed for MP4 output.
 
 From the repository root, point `RADCOUNTER_ISAAC_ROOT` and `RADCOUNTER_EMBREE_ROOT` at your installations as in the [GUI setup](https://moeuu.github.io/RadInterAct/guide.html#isaac). Use a separate output directory. The first command that fetches assets downloads 18 CC0 JPEG maps.
 
@@ -30,6 +30,8 @@ cd outputs/inspection
 "$repo/.venv/bin/python" "$demo/textures.py"
 blender -b --factory-startup --python-exit-code 1 --python "$demo/render.py" -- --export
 ```
+
+The recordings use Japanese signage. The source defaults to short English labels. For localized signs, pass `--signs /path/to/signs.json` to both the export and Cycles commands. Use a UTF-8 object such as `{"power":"AUX","voltage":"HV","access":"STAFF","rover":"RI"}` and keep the text short enough for each panel.
 
 This writes `gallery.usdc` and its `textures/` directory. The USD contains visual parts in their rigid-body frames. The drive script adds their poses, wheel drives, collision geometry and viewport camera. After completing NVIDIA's license setup, use the Python environment that contains Isaac Sim.
 
