@@ -1,22 +1,16 @@
 # Changelog
 
-## [1.1.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.1.0) · 2026-12-28
+## [v1.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-28
 
-- [Mechanical pad exchange](../examples/pad_exchange) with driven slides, contact-confirmed storage and pickup of a second cartridge. Four-room and inspection recordings are in 1080p.
-
-- Screen handling requires bilateral finger contact, checks the carrying joint and verifies support and stability after release.
-- [Three-facility study](../validation/isonees/REPRODUCE.md) with a common station, two independently tracked sources, and Geant4 comparisons at the recorded poses.
-- [Inspection gallery](../examples/inspection_gallery) with a six-wheel PhysX rover, an exportable service corridor, a moving detector, synchronized Isaac Sim and path-traced video, and an interactive [mesh comparison](https://moeuu.github.io/RadInterAct/guide.html#gallery).
-
-## [1.0.0](https://github.com/moeuu/RadInterAct/releases/tag/v1.0) · 2026-12-27
-
-First tagged release. The Python package, both Isaac extensions and the ROS 2 packages share version 1.0.0.
+The Python package, both Isaac Sim extensions and the ROS 2 packages share version 1.0.0.
 
 - A Python 3.12 core with a CPU example for comparing detector readings at two distances.
-- Contact-driven wiping on irregular surface deposits, transfer to a collection case and shield placement in Isaac Sim.
+- [Mechanical pad exchange](../examples/pad_exchange) with sliding lids, contact-confirmed storage and pickup of a second cartridge. Each cartridge remains a separate radiation source.
+- Shield handling requires contact with both fingers. The handle remains collidable during transport, and the screen must settle on a support after release.
 - Direct and scattered photon transport with Embree, material geometry and energy-dependent detector response.
-- [Three-facility study](../validation/isonees/REPRODUCE.md) with matched robot executions and Geant4 transport comparisons.
-- [Documentation](https://moeuu.github.io/RadInterAct/guide.html) and a [four-room recording](https://moeuu.github.io/RadInterAct/#demo) with per-stage readings.
+- [Three-facility study](../validation/isonees/REPRODUCE.md) with matched robot executions and Geant4 transport comparisons at the recorded poses.
+- [Inspection gallery](../examples/inspection_gallery) with a six-wheel PhysX rover, an exportable service corridor, a moving detector, synchronized Isaac Sim and path-traced video, and an interactive [mesh comparison](https://moeuu.github.io/RadInterAct/guide.html#gallery).
+- [Documentation](https://moeuu.github.io/RadInterAct/guide.html) and [1080p recordings](https://moeuu.github.io/RadInterAct/#demo) with readings from each stage of the four-room run.
 
 The source release keeps the `radcounter` import and command names. Isaac Sim,
 its robot assets, Geant4 datasets and optional language models are separate downloads.

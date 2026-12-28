@@ -97,7 +97,7 @@ the arm picks up a separate clean cartridge and returns to the wall.
 
 The five surveys follow one execution of the [three-facility study](validation/isonees/REPRODUCE.md). Each 20-second window records a count and an expected rate. The wall probe can still see the loaded pad just after wiping. Once the arm carries it away, the same activity contributes to the survey at the collection case.
 
-[Four-room local pickup](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/local-pickup.mp4) · [Pipe gallery](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/pipe-gallery.mp4) · [Cylindrical vessel](https://github.com/moeuu/RadInterAct/releases/download/v1.1.0/vessel.mp4)
+[Four-room local pickup](https://github.com/moeuu/RadInterAct/releases/download/v1.0/local-pickup.mp4) · [Pipe gallery](https://github.com/moeuu/RadInterAct/releases/download/v1.0/pipe-gallery.mp4) · [Cylindrical vessel](https://github.com/moeuu/RadInterAct/releases/download/v1.0/vessel.mp4)
 
 ## Releases
 

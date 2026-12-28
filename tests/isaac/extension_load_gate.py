@@ -25,7 +25,7 @@ def main() -> int:
         assert enabled is not False
         assert manager.is_extension_enabled("radcounter.isaac")
         extension = manager.get_extension_dict("radcounter.isaac")
-        assert extension["package"]["version"] == "1.1.0"
+        assert extension["package"]["version"] == "1.0.0"
         print(json.dumps({"enabled": True, "version": extension["package"]["version"]}), flush=True)
         manager.set_extension_enabled_immediate("radcounter.isaac", False)
         return 0

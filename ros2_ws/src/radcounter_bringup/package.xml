@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>radcounter_bringup</name>
-  <version>1.1.0</version>
+  <version>1.0.0</version>
   <description>ROS 2 Jazzy launch and adapter configuration for RadInterAct.</description>
   <maintainer email="73044090+moeuu@users.noreply.github.com">Eiji Morita</maintainer>
   <license>BSD-3-Clause</license>
